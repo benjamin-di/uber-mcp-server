@@ -134,12 +134,15 @@ def pick(found: list[dict[str, Any]], choice: str) -> dict[str, Any]:
     raise UberError("option_not_found")
 
 
+def profile_fields(profile: dict[str, Any] | None) -> dict[str, Any]:
+    """The rider profile fields Uber takes. Without a profile m.uber.com sends an empty UUID, so this does too."""
+    if not profile:
+        return {"profileType": "Personal", "profileUUID": ""}
+    return {"profileType": profile["type"], "profileUUID": profile["uuid"]}
+
+
 def products_variables(pickup: dict[str, Any], dropoff: dict[str, Any], payment: dict[str, Any]) -> dict[str, Any]:
-    pay = {
-        "paymentProfileUUID": payment["method"]["id"],
-        "profileType": payment["profile"]["type"],
-        "profileUUID": payment["profile"]["uuid"],
-    }
+    pay = {"paymentProfileUUID": payment["method"]["id"], **profile_fields(payment["profile"])}
     return {
         "pickup": dict(trip_location(pickup)["coordinate"]),
         "destinations": [dict(trip_location(dropoff)["coordinate"])],

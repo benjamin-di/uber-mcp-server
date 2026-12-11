@@ -79,6 +79,10 @@ and its keep-alive reads both sites every 4 hours so `jwt-session` never lapses 
 (`paymentProfileUUID`, `paymentMethodDisplayName`, `profileTokenType`, `profileType`, `profileUUID`,
 `useCredits: false`). It answers `tripRequest.uuid` (the trip) or `errorCode` and `errorKey`.
 
+Some accounts (seen in India) have an empty `currentUser.profiles`. For them m.uber.com still prices and books, sending
+`profileType: "Personal"` with `profileUUID: ""`; `TripRequest` rejects a missing `profileUUID` (`String!`) with a
+400 `BAD_USER_INPUT`, so the server sends the empty string too, in `Products` as well.
+
 ## Prices
 
 `Products` answers `products.tiers[].products[]`; a product can appear in more than one tier and is listed once. Each

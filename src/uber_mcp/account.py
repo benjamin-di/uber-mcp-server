@@ -70,8 +70,11 @@ class Account:
         methods = self.payment_methods(user)
         if choice:
             needle = choice.strip().casefold()
-            method = next((m for m in methods if m["id"] == choice.strip()), None) or next(
-                (m for m in methods if needle and needle in (m["name"] or "").casefold()), None
+            # An exact name wins over a partial one, so "Cash" never picks "Uber Cash".
+            method = (
+                next((m for m in methods if m["id"] == choice.strip()), None)
+                or next((m for m in methods if needle and needle == (m["name"] or "").casefold()), None)
+                or next((m for m in methods if needle and needle in (m["name"] or "").casefold()), None)
             )
             if method is None:
                 raise UberError("payment_not_found")
@@ -80,6 +83,9 @@ class Account:
             if method is None:
                 raise UberError("payment_not_found", log_detail="no payment method on the account")
         profiles = [p for p in user.get("profiles") or [] if isinstance(p, dict) and p.get("uuid")]
+        # Some accounts (seen in India) have no profiles at all; m.uber.com still prices and books for them.
+        if not profiles and not (user.get("profiles") or []):
+            return {"method": method, "profile": None}
         if not profiles:
             raise UberError("schema_changed", log_detail="no rider profile")
         profile = next((p for p in profiles if p.get("type") == "Personal"), None)

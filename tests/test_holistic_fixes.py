@@ -155,6 +155,33 @@ def test_business_only_profile_is_refused(booking_service, fake):
     assert code(booking_service.account.payment) == "payment_not_found"
 
 
+def test_account_without_profiles_prices_and_books_without_profile_fields(booking_service, fake):
+    # Seen on Indian accounts: no profiles at all, yet m.uber.com prices and books.
+    user = fx.user()
+    user["currentUser"]["profiles"] = []
+    fake.override["CurrentUserRidersWeb"] = {"data": user}
+    assert booking_service.account.payment()["profile"] is None
+    p = preview(booking_service)
+    assert booking_service.request_ride(*ARGS, p["confirm_token"])["requested"] is True
+    sent = [v for op, _, v in fake.sent if op in ("Products", "TripRequest")]
+    assert sent and all((v.get("payment") or v).get("profileUUID") == "" for v in sent)
+
+
+def test_exact_payment_name_beats_partial_match(booking_service, fake):
+    user = fx.user()
+    user["currentUser"]["paymentProfiles"].insert(
+        0,
+        {
+            "uuid": "00000000-0000-4000-8000-0000000000c9",
+            "tokenType": "uber_cash",
+            "hasBalance": True,
+            "displayable": {"displayName": "Uber Cash", "iconURL": "https://example.invalid/u.png"},
+        },
+    )
+    fake.override["CurrentUserRidersWeb"] = {"data": user}
+    assert booking_service.account.payment("Cash")["method"]["name"] == "Cash"
+
+
 # -- Session rider binding, mismatch invalidation & concurrent cookie merge -------------------------------------------
 
 
