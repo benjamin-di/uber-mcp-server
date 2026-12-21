@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.8.3] - 2026-12-12
+
+### Fixed
+
+- Open the application directly through ordinary single sign-on and keep it signed out after local logout until the user starts sign-in again.
+
+### Upgrade
+
+- Action required: None.
+- Rollback: compatible with 0.8.2. Restore the preceding application and its locked dependencies together.
+
 ## [0.8.2] - 2026-11-29
 
 ### Fixed

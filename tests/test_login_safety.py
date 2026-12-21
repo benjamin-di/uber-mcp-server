@@ -202,9 +202,8 @@ def test_dockerfile_login_caches_patchright_before_login_requirements():
     install_policy = dockerfile.index("python -m signin_window.browser install-policy")
 
     assert copy_patchright < install_patchright < copy_login < install_login < install_policy
-    assert "apt-get upgrade" in dockerfile
-    assert "CHROME_SHA256" in dockerfile
-    assert "NOVNC_SHA256" in dockerfile
+    assert "FROM ghcr.io/benjamin-di/mcp-login-base:" in dockerfile
+    assert "@sha256:" in dockerfile
     assert "scripts/embed-build-identity.py" in dockerfile
     assert "symlink_to('/usr/local/bin/browser-node')" in dockerfile
     assert "USER 1000:1000" in dockerfile

@@ -9,7 +9,7 @@ import re
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from urllib.parse import parse_qs, quote, urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 import anyio.to_thread
 from signin_window.connections import badge, disconnect_confirmation
@@ -18,7 +18,7 @@ from signin_window.oidc import BrowserAuth, OIDCConfig
 from signin_window.state import PrivateStateBusyError, exclusive_lock
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
-from starlette.requests import HTTPConnection
+from starlette.requests import HTTPConnection, Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from starlette.routing import Mount, Route
 
@@ -278,7 +278,7 @@ class Connections:
 
     async def index(self, request):
         if self.auth.identity(request) is None:
-            return RedirectResponse(self.path + "login", status_code=303)
+            return self.auth.entry(request)
         suite = self.auth.suite(request)
         person = self.identity(request)
         if person is None:  # signed in, but no Uber connection here is theirs: sending them to sign-in would loop
@@ -627,9 +627,7 @@ class Connections:
                 link_id = path.rsplit("/", 1)[-1]
                 if re.fullmatch(r"[A-Za-z0-9_-]{32,64}", link_id):
                     target = portal.prefix + "/connect/" + link_id
-                    return await RedirectResponse(
-                        portal.path + "login?next=" + quote(target, safe=""), status_code=303
-                    )(scope, receive, send)
+                    return await portal.auth.entry(Request(scope), next=target)(scope, receive, send)
             await app(scope, receive, send)
 
         return protected

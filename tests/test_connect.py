@@ -486,7 +486,7 @@ def test_anonymous_links_require_browser_identity_and_never_accept_mcp_headers(h
     path = owner_link(http)
     http.cookies.clear()
     page = http.get(path, follow_redirects=False)
-    assert page.status_code == 303 and page.headers["location"].startswith("/uber/connections/login?next=")
+    assert page.status_code == 303 and page.headers["location"].startswith("/uber/connections/login?automatic=1&next=")
     for suffix in ("/state", "/novnc/vnc.html"):
         response = http.get(path + suffix, headers={"Authorization": f"Bearer {TOKEN}", HEADER: "second"})
         assert response.status_code == 404
@@ -822,7 +822,7 @@ def test_another_owner_action_fails_promptly_while_lifecycle_cleanup_is_running(
 def test_signed_out_home_goes_straight_to_sign_in_and_an_unbound_person_is_refused_without_a_loop(http):
     http.cookies.clear()
     home = http.get("/", follow_redirects=False)
-    assert home.status_code == 303 and home.headers["location"] == "/uber/connections/login"
+    assert home.status_code == 303 and home.headers["location"] == "/uber/connections/login?automatic=1"
     browser_owner(http, subject="subject-unbound")
     refused = http.get("/", follow_redirects=False)
     assert refused.status_code == 403 and "This sign-in cannot manage an Uber connection." in refused.text
