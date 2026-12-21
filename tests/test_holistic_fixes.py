@@ -155,6 +155,139 @@ def test_business_only_profile_is_refused(booking_service, fake):
     assert code(booking_service.account.payment) == "payment_not_found"
 
 
+def test_account_with_empty_profiles_prices_and_books_with_empty_profile_uuid(booking_service, fake):
+    # Seen on Indian accounts: explicit empty profiles list, yet m.uber.com prices and books.
+    user = fx.user()
+    user["currentUser"]["profiles"] = []
+    fake.override["CurrentUserRidersWeb"] = {"data": user}
+    assert booking_service.account.payment()["profile"] is None
+    p = preview(booking_service)
+    assert booking_service.request_ride(*ARGS, p["confirm_token"])["requested"] is True
+    products = [v for op, _, v in fake.sent if op == "Products"]
+    trips = [v for op, _, v in fake.sent if op == "TripRequest"]
+    assert products and trips
+    for v in products:
+        assert v["profileType"] == "Personal" and v["profileUUID"] == ""
+        assert v["payment"]["profileType"] == "Personal" and v["payment"]["profileUUID"] == ""
+    for v in trips:
+        assert v["payment"]["profileType"] == "Personal" and v["payment"]["profileUUID"] == ""
+
+
+def test_account_with_empty_profiles_supports_reserve_and_deep_check(reserve, fake):
+    svc, args, _ = reserve
+    user = fx.user()
+    user["currentUser"]["profiles"] = []
+    fake.override["CurrentUserRidersWeb"] = {"data": user}
+    when = (datetime.now(UTC) + timedelta(days=2)).replace(microsecond=0)
+    opts = svc.ride_options("Example Mall", "Example Airport", None, when.isoformat(), "Etc/UTC")
+    assert opts["options"]
+    p = svc.reserve_ride(**args)
+    assert svc.reserve_ride(confirm=p["confirm_token"])["reserved"] is True
+    trips = [v for op, _, v in fake.sent if op == "TripRequest"]
+    assert trips and trips[-1]["type"] == "RESERVE"
+    assert trips[-1]["payment"]["profileType"] == "Personal" and trips[-1]["payment"]["profileUUID"] == ""
+    svc._deep_check()
+
+
+@pytest.mark.parametrize(
+    "bad_profiles",
+    [
+        "MISSING",
+        None,
+        {},
+        "",
+        False,
+        0,
+        123,
+        [None],
+        [{}],
+        [{"type": "Business"}],
+        [{"type": "Business", "uuid": ""}],
+        [{"type": "Personal", "uuid": ""}],
+        [{"type": "Personal", "uuid": "   "}],
+        [{"type": "Personal", "uuid": 123}],
+    ],
+)
+def test_missing_or_malformed_profiles_fail_closed(booking_service, fake, bad_profiles):
+    user = fx.user()
+    if bad_profiles == "MISSING":
+        user["currentUser"].pop("profiles", None)
+    else:
+        user["currentUser"]["profiles"] = bad_profiles
+    fake.override["CurrentUserRidersWeb"] = {"data": user}
+    assert code(booking_service.account.payment) == "schema_changed"
+    assert "TripRequest" not in fake.ops()
+
+
+def test_partial_graphql_error_with_null_profiles_fails_closed(booking_service, fake):
+    user = fx.user()
+    user["currentUser"]["profiles"] = None
+    fake.override["CurrentUserRidersWeb"] = {
+        "data": user,
+        "errors": [{"message": "profiles temporarily unavailable"}],
+    }
+    assert code(booking_service.account.payment) == "schema_changed"
+    assert "TripRequest" not in fake.ops()
+
+
+def test_profile_drift_between_preview_and_confirm_is_refused(booking_service, reserve, fake):
+    # On-demand: empty profiles at preview -> populated profile at confirm.
+    empty = fx.user()
+    empty["currentUser"]["profiles"] = []
+    fake.override["CurrentUserRidersWeb"] = {"data": empty}
+    p = preview(booking_service)
+    fake.override["CurrentUserRidersWeb"] = {"data": fx.user()}
+    assert code(booking_service.request_ride, *ARGS, p["confirm_token"]) == "terms_changed"
+    assert "TripRequest" not in fake.ops()
+
+    # Reserve: populated profile at preview -> empty profiles at confirm.
+    svc, args, _ = reserve
+    fake.override["CurrentUserRidersWeb"] = {"data": fx.user()}
+    rp = svc.reserve_ride(**args)
+    fake.override["CurrentUserRidersWeb"] = {"data": empty}
+    with pytest.raises(UberError) as exc:
+        svc.reserve_ride(confirm=rp["confirm_token"])
+    assert exc.value.code == "terms_changed"
+    assert "TripRequest" not in fake.ops()
+
+
+def test_exact_payment_name_beats_partial_match_and_handles_whitespace(booking_service, fake):
+    user = fx.user()
+    user["currentUser"]["paymentProfiles"].insert(
+        0,
+        {
+            "uuid": "00000000-0000-4000-8000-0000000000c9",
+            "tokenType": "uber_cash",
+            "hasBalance": True,
+            "displayable": {"displayName": "Uber Cash", "iconURL": "https://example.invalid/u.png"},
+        },
+    )
+    # Also pad the exact displayName with trailing space to test trimmed exact matching.
+    for p in user["currentUser"]["paymentProfiles"]:
+        if p["displayable"]["displayName"] == "Cash":
+            p["displayable"]["displayName"] = "Cash "
+    fake.override["CurrentUserRidersWeb"] = {"data": user}
+    assert booking_service.account.payment("Cash")["method"]["name"] == "Cash "
+    assert booking_service.account.payment(" cash ")["method"]["name"] == "Cash "
+    # Partial fallback still works for cards, and UUID takes precedence over names.
+    assert "Visa" in booking_service.account.payment("Visa")["method"]["name"]
+    assert booking_service.account.payment("00000000-0000-4000-8000-0000000000c9")["method"]["name"] == "Uber Cash"
+
+    # Without standalone Cash, "Cash" falls back to "Uber Cash".
+    user["currentUser"]["paymentProfiles"] = [
+        p for p in user["currentUser"]["paymentProfiles"] if p["displayable"]["displayName"].strip() != "Cash"
+    ]
+    fake.override["CurrentUserRidersWeb"] = {"data": user}
+    booking_service.account.user(fresh=True)
+    assert booking_service.account.payment("Cash")["method"]["name"] == "Uber Cash"
+
+
+def test_profile_fields_requires_explicit_none_for_empty_uuid():
+    assert rides.profile_fields(None) == {"profileType": "Personal", "profileUUID": ""}
+    with pytest.raises(KeyError):
+        rides.profile_fields({})
+
+
 # -- Session rider binding, mismatch invalidation & concurrent cookie merge -------------------------------------------
 
 

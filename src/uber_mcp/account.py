@@ -64,14 +64,19 @@ class Account:
         return out
 
     def payment(self, choice: str | None = None) -> dict[str, Any]:
-        """The payment method and rider profile a fare or a booking uses: ``choice`` (an id or part of a name), else
-        the one last selected in the Uber app; always the personal profile."""
+        """The payment method and rider profile a fare or a booking uses: ``choice`` (an id, exact name, or substring
+        fallback), else the one last selected in the Uber app; always the personal profile (or ``None`` when Uber
+        returns an explicit empty ``profiles`` list)."""
         user = self.user()
         methods = self.payment_methods(user)
         if choice:
-            needle = choice.strip().casefold()
-            method = next((m for m in methods if m["id"] == choice.strip()), None) or next(
-                (m for m in methods if needle and needle in (m["name"] or "").casefold()), None
+            raw = choice.strip()
+            needle = raw.casefold()
+            # Prefer an exact name match over a partial one (e.g. "Cash" over "Uber Cash" when both exist).
+            method = (
+                next((m for m in methods if m["id"] == raw), None)
+                or next((m for m in methods if needle and needle == (m["name"] or "").strip().casefold()), None)
+                or next((m for m in methods if needle and needle in (m["name"] or "").casefold()), None)
             )
             if method is None:
                 raise UberError("payment_not_found")
@@ -79,7 +84,15 @@ class Account:
             method = next((m for m in methods if m["selected"]), methods[0] if methods else None)
             if method is None:
                 raise UberError("payment_not_found", log_detail="no payment method on the account")
-        profiles = [p for p in user.get("profiles") or [] if isinstance(p, dict) and p.get("uuid")]
+        raw_profiles = user.get("profiles")
+        if not isinstance(raw_profiles, list):
+            raise UberError("schema_changed", log_detail="profiles missing or not a list")
+        if not raw_profiles:
+            # Some accounts (seen in India) return an empty profiles list; m.uber.com still prices and books for them.
+            return {"method": method, "profile": None}
+        profiles = [
+            p for p in raw_profiles if isinstance(p, dict) and isinstance(p.get("uuid"), str) and p["uuid"].strip()
+        ]
         if not profiles:
             raise UberError("schema_changed", log_detail="no rider profile")
         profile = next((p for p in profiles if p.get("type") == "Personal"), None)

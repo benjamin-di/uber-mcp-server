@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.8.4] - 2026-12-21
+
+### Fixed
+
+- Support accounts whose `currentUser.profiles` is an explicit empty list (`[]`) by sending `profileType: "Personal"` with `profileUUID: ""` in `Products` and `TripRequest`, while continuing to fail closed on missing, null, or malformed profile data (thanks @BearTS).
+- Prefer exact trimmed case-insensitive payment method name matches over partial matches so `"Cash"` selects Cash instead of `"Uber Cash"` when both exist (thanks @BearTS).
+
+### Upgrade
+
+- Action required: None.
+- Rollback: compatible with 0.8.3.
+
 ## [0.8.3] - 2026-12-12
 
 ### Fixed

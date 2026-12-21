@@ -79,6 +79,12 @@ and its keep-alive reads both sites every 4 hours so `jwt-session` never lapses 
 (`paymentProfileUUID`, `paymentMethodDisplayName`, `profileTokenType`, `profileType`, `profileUUID`,
 `useCredits: false`). It answers `tripRequest.uuid` (the trip) or `errorCode` and `errorKey`.
 
+Some accounts (seen in India) have an explicit empty `currentUser.profiles` list (`[]`). For them `m.uber.com` still
+prices and books on-demand rides by sending `profileType: "Personal"` with `profileUUID: ""` (`TripRequest` rejects a
+missing `profileUUID` with 400 `BAD_USER_INPUT`), so the server sends those same fields in `Products` and `TripRequest`
+(scheduled `RESERVE` requests reuse the same helper, though live behavior for profileless Reserve rides has not been
+independently verified). Missing, `null`, or non-list `currentUser.profiles` still fail closed with `schema_changed`.
+
 ## Prices
 
 `Products` answers `products.tiers[].products[]`; a product can appear in more than one tier and is listed once. Each
