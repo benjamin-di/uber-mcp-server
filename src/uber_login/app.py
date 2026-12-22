@@ -105,6 +105,8 @@ def _serve() -> None:
         minutes=minutes,
         xvfb=os.environ.get("UBER_LOGIN_XVFB") or "Xvfb",
         x11vnc=os.environ.get("UBER_LOGIN_X11VNC") or "x11vnc",
+        # The relay, or the admin command, follows every window; one nobody follows (a crash) frees its slot.
+        abandon_after=120,
     )
     app = build_app(
         windows,

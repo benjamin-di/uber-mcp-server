@@ -17,8 +17,8 @@ names the area, such as `places_empty` or `prices_empty`): compare with this pag
 - `riders.uber.com`: the trips site. `POST /graphql` serves the account, payment methods, trips and trip details. A
   browser that signed in on `m.uber.com` gets its cookies here through Uber's single sign-on on its first visit to
   `/trips`.
-- `auth.uber.com`: Uber's sign-in pages, shown only in the sign-in window. A GraphQL call redirected there is signed
-  out; the server never requests it.
+- `auth.uber.com`: Uber's sign-in pages, shown in the sign-in window. A GraphQL call redirected there is signed out.
+  The server opens it only to renew a site's cookie ([Renewal](#renewal)), and only as a page.
 - `accounts.google.com`, `appleid.apple.com`: shown in the sign-in window only for Uber's "continue with" buttons.
 
 ## Requests
@@ -42,6 +42,15 @@ names the area, such as `places_empty` or `prices_empty`): compare with this pag
 Only cookies for `uber.com` and its subdomains are kept. The server writes renewed cookies back to the session file,
 and its keep-alive reads both sites every 4 hours so `jwt-session` never lapses while the server runs.
 `uber_status.cookie_expiry` shows the soonest expiry of each.
+
+### Renewal
+
+A site refuses every call without its `csid` (302 to `auth.uber.com`), though `sid` still has months; reading or opening
+its pages does not extend it. `auth.uber.com` has a `csid` of its own that lasts as long as `sid`. Opening
+`m.uber.com/go/login-redirect` or `riders.uber.com/trips` without that site's `csid` leads through `auth.uber.com/v2/`
+straight back, with a new one for 30 days, by redirects alone (seen December 2026 with plain requests and the browser's
+`User-Agent`; `sid` stays the same and the old cookies keep working). Without the sign-on's `csid` it shows the sign-in
+page instead. Uber's payments site has a `csid` too, which the server does not need.
 
 ## Answers
 

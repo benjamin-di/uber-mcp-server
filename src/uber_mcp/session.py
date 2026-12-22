@@ -39,6 +39,11 @@ COOKIE_NAME = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]{1,256}\Z")
 # Cookies that say how long the sign-in lasts (status shows the soonest expiry of each).
 AUTH_COOKIES = ("sid", "csid", "jwt-session")
 EXPIRES_SOON = 5 * 86400
+# Each site's own cookie (csid) lasts 30 days. Uber's sign-on gives a new one while the sign-in itself (sid) and the
+# sign-on site's csid last, some 180 days: ``Uber.renew`` asks for it this long before the end.
+SITES = ("m.uber.com", "riders.uber.com")
+SIGN_ON = "auth.uber.com"
+RENEW_BEFORE = 10 * 86400
 
 
 def uber_domain(domain: str) -> bool:
@@ -67,6 +72,23 @@ def clean_cookies(cookies: list[dict[str, Any]]) -> list[dict[str, Any]]:
             }
         )
     return out
+
+
+def cookie_end(cookies: list[dict[str, Any]], name: str, site: str) -> float:
+    """When ``site``'s cookie ``name`` ends (0: there is none; a cookie without an end does not end)."""
+    ends = [c["expires"] or float("inf") for c in cookies if c["name"] == name and c["domain"].lstrip(".") == site]
+    return max(ends, default=0)
+
+
+def site_cookie(cookies: list[dict[str, Any]], site: str) -> str | None:
+    return next((c["value"] for c in cookies if c["name"] == "csid" and c["domain"].lstrip(".") == site), None)
+
+
+def sites_to_renew(cookies: list[dict[str, Any]], now: float, before: float = RENEW_BEFORE) -> list[str]:
+    """The sites whose cookie ends within ``before`` and that Uber's sign-on can still renew."""
+    if min(cookie_end(cookies, "sid", "uber.com"), cookie_end(cookies, "csid", SIGN_ON)) <= now:
+        return []
+    return [site for site in SITES if cookie_end(cookies, "csid", site) <= now + before]
 
 
 def to_jar(cookies: list[dict[str, Any]]) -> http.cookiejar.CookieJar:
@@ -345,7 +367,8 @@ class Session:
         upd_map = {key(c): c for c in updated}
         merged = {key(c): c for c in current}
         for k in set(base_map) - set(upd_map):
-            merged.pop(k, None)
+            if merged.get(k) == base_map[k]:  # what the answer cleared, not what has replaced it since
+                del merged[k]
         for k, c in upd_map.items():
             if base_map.get(k) != c:
                 merged[k] = c
@@ -386,18 +409,55 @@ class Session:
             except (OSError, ValueError) as exc:  # the in-memory cookies still apply to this process
                 log.error("could not persist the session (%s)", type(exc).__name__)
 
-    def mark(self, state: str, generation: int) -> None:
-        """What Uber said about ``generation``: "live" (a read worked as the rider) or "dead" (refused)."""
+    def save_renewed(
+        self, jar: http.cookiejar.CookieJar, before: list[dict[str, Any]], generation: int, *, rider, dir_ino
+    ) -> str:
+        """Save renewed site cookies, first to disk: "saved"; "superseded" when another process renewed the same sign-in
+        first, and its cookies stay; "failed" when the sign-in is no longer this one or saving did not work."""
+        after = from_jar(jar)
+        try:
+            with self.connection.locked() as control, self._lock:
+                held = self._held
+                if control["state"] != "active" or (control["rider"] and control["rider"] != rider):
+                    return "failed"
+                if held is None or held.generation != generation or held.state == "dead":
+                    return "failed"
+                with locked(self._lock_path):
+                    if dir_ino is not None and self._dir_ino() != dir_ino:
+                        return "failed"
+                    current = self._parse()
+                    if current["generation"] != generation or current["account"].get("uuid") != rider:
+                        return "failed"
+                    if any(site_cookie(current["cookies"], s) != site_cookie(before, s) for s in SITES):
+                        return "failed" if sites_to_renew(current["cookies"], self._clock()) else "superseded"
+                    merged = self._merge_cookies(current["cookies"], after, before)
+                    self._write({**current, "cookies": merged})
+                    held.cookies, self._file = merged, file_key(self.path)
+                    return "saved"
+        except (UberError, OSError, ValueError) as exc:
+            log.error("could not save the renewed sign-in (%s)", type(exc).__name__)
+            return "failed"
+
+    def mark(self, state: str, generation: int, *, sent: tuple[str, str | None] | None = None) -> bool:
+        """What Uber said about ``generation``: "live" (a read worked as the rider) or "dead" (refused). ``sent``:
+        the site and its cookie a refusal is about; False when a newer one, or a new sign-in, has replaced it."""
         with self._lock:
+            if sent is not None:
+                self._refresh()
             held = self._held
+            if sent is not None and held is not None and held.generation > generation:
+                return False
             if held is None or held.generation != generation or held.state == "dead":
-                return
+                return True
+            if sent is not None and site_cookie(held.cookies, sent[0]) != sent[1]:
+                return False
             held.state = state
             if state == "live":
                 held.verified_at = self._clock()
             else:
                 held.dead_at = self._clock()
                 log.warning("session generation %d refused by Uber", generation)
+            return True
 
     @property
     def account(self) -> dict[str, str] | None:
@@ -410,6 +470,13 @@ class Session:
             self._refresh()
             return self._error is None and self._held is not None and self._held.state == "unverified"
 
+    def sites_to_renew(self, before: float = RENEW_BEFORE) -> list[str]:
+        with self._lock:
+            self._refresh()
+            if self._error or self._held is None or self._held.state == "dead":
+                return []
+            return sites_to_renew(self._held.cookies, self._clock(), before)
+
     def never_signed_in(self) -> bool:
         return not self.path.exists()
 
@@ -421,10 +488,18 @@ class Session:
                 return {"signed_in": False, "state": error or "none", "generation": 0}
             expiry = {}
             for name in AUTH_COOKIES:
-                times = [c["expires"] for c in held.cookies if c["name"] == name and c["expires"]]
+                sites = ("uber.com",) if name == "sid" else SITES  # Uber's other sites have a csid too
+                times = [
+                    c["expires"]
+                    for c in held.cookies
+                    if c["name"] == name and c["expires"] and c["domain"].lstrip(".") in sites
+                ]
                 expiry[name] = min(times) if times else None
-            # jwt-session is renewed on reads; the others have only been seen to end when a new sign-in replaces them.
-            ends = min((expiry[n] for n in ("sid", "csid") if expiry[n]), default=None)
+            # jwt-session is renewed on reads and csid well ahead (Uber.renew): one that ends soon was not renewed.
+            lasting = [cookie_end(held.cookies, "sid", "uber.com")]
+            lasting += [cookie_end(held.cookies, "csid", site) for site in SITES]
+            first = min(lasting)
+            ends = None if first == float("inf") else first or self._clock()  # a missing one has ended
             return {
                 "signed_in": held.state == "live",
                 "state": held.state,

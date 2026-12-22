@@ -238,8 +238,9 @@ by `tests/test_safety.py` and `tests/test_booking.py`:
 
 ## Other safety
 
-- **Only Uber.** Requests go only to `m.uber.com` and `riders.uber.com`, and only with the GraphQL operations listed
-  in `src/uber_mcp/uber.py`; a redirect is never followed.
+- **Only Uber.** Questions go only to `m.uber.com` and `riders.uber.com`, and only with the GraphQL operations listed
+  in `src/uber_mcp/uber.py`; a redirect is never followed. Renewing the sign-in opens pages on these two and
+  `auth.uber.com`, and nowhere else.
 - **Gentle.** One request at a time, up to 8 in quick succession and then about one a second, a daily request budget, and a pause of 5 minutes (30 when it
   repeats within two hours) whenever Uber pushes back.
 - **Your account only.** The server acts for the signed-in rider (with [several accounts](#accounts), for the
@@ -278,7 +279,9 @@ the session and closes. A running server picks up the new session with its next 
 
 - No Chrome? Run `uvx --from "uber-mcp[login]" patchright install chromium`, then
   `uvx --from "uber-mcp[login]" uber-mcp login --browser chromium`.
-- Uber decides how long a session lasts. The server reads both of Uber's sites every 4 hours
+- Uber decides how long a session lasts, some 180 days so far. Its two sites want a new cookie every 30 days; from ten
+  days before, the server fetches one through Uber's own sign-on, without you (`uber_status.sign_in_renewed_at`). If
+  Uber does not simply pass it on, you are reminded in time. The server reads both of Uber's sites every 4 hours
   (`UBER_KEEPALIVE_SECONDS`), which lets Uber renew its short-lived cookies; `uber_status` shows when each sign-in
   cookie expires. `sign_in_expiry` names the day the first lasting one does; from five days before, it and price
   checks carry a reminder to sign in again. When the session ends, tools return `session_expired`: sign in again.

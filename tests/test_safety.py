@@ -19,6 +19,8 @@ NETWORK_MODULES = {"urllib.request", "http.client", "socket", "httpx", "requests
 
 def test_hosts_and_operations_are_pinned():
     assert {"m.uber.com", "riders.uber.com"} == uber.HOSTS
+    # Pages opened to renew a sign-in: Uber's own two sites and its sign-on between them.
+    assert {"m.uber.com", "riders.uber.com", "auth.uber.com"} == uber.SIGN_ON_HOSTS
     assert set(uber.READ_OPERATIONS) == {
         "Activities", "DateTimeReservationData", "GetReservation",
         "CurrentUserRidersWeb", "GetArrears", "GetReceipt", "GetTrip", "CancellationInformation", "GetStatus",

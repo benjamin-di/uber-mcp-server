@@ -61,6 +61,7 @@ CANARY_TTL, CANARY_RETRY = 55 * 60, 5 * 60
 DEEP_TTL, DEEP_RETRY = 24 * 3600, 30 * 60
 KEEPALIVE_POLL, KEEPALIVE_RETRY = 60, 15 * 60
 LIST_CACHE_TTL = 600
+RENEW_RETRY, RENEW_RETRY_ENDED = 6 * 3600, 600  # between tries to renew a sign-in: ten days ahead, or too late
 APPROVE = {
     "type": "object",
     "properties": {"approve": {"type": "boolean", "title": "Yes, do this"}},
@@ -166,6 +167,7 @@ class UberService:
         self.shared = shared or self.state
         self.session = Session(settings.session_path, settings.session_key)
         self.uber = Uber(transport or Transport(self.shared), self.session)
+        self.uber.renewer = self.renew_sign_in
         self.places = Places(self.uber)
         self.account = Account(self.uber)
         self.ledger = Ledger(settings.state_dir)
@@ -304,6 +306,24 @@ class UberService:
         self.state.record("last_keepalive_at", self.state.now())
         self.state.session_proven()
 
+    def renew_sign_in(self, until: float | None = None) -> str:
+        """Renew site cookies that end soon, for the keep-alive or for a question that finds one ended. Every try, in
+        any process, goes through one claim. "ok", "person" (Uber wants one) or "failed" (nothing changed)."""
+        if not self.session.sites_to_renew():
+            return "ok"
+        generation = self.session.status().get("generation")
+        ended = bool(self.session.sites_to_renew(before=0))
+        last = self.state.claim("renewal", generation, RENEW_RETRY_ENDED if ended else RENEW_RETRY)
+        if last is not None:
+            return "ok" if not self.session.sites_to_renew(before=0) else last
+        try:
+            result = self.uber.renew(until)
+        except UberError as exc:
+            log.warning("sign-in not renewed: %s", exc.code)
+            return "failed"
+        self.state.record("renewal", {"at": self.state.now(), "generation": generation, "result": result})
+        return result
+
     def keepalive_due(self, failed_at: float | None) -> bool:
         if self.session.never_signed_in():
             return False
@@ -330,6 +350,7 @@ class UberService:
                 session[key] = iso(session[key])
         if isinstance(session.get("cookie_expiry"), dict):
             session["cookie_expiry"] = {k: iso(v) for k, v in session["cookie_expiry"].items()}
+        renewal = self.state.get("renewal") or {}
         snapshot = self.state.snapshot()
         if self.shared is not self.state:  # Uber's budget and pause are the server's, not this account's
             shared = self.shared.snapshot()
@@ -340,6 +361,11 @@ class UberService:
             **session,
             **snapshot,
             **({"sign_in_expiry": expiry} if expiry else {}),
+            **(
+                {"sign_in_renewed_at": iso(renewal["at"])}
+                if renewal.get("result") == "ok" and renewal.get("generation") == session.get("generation")
+                else {}
+            ),
             "booking": self.booking.caps(),
             "sign_in_links": self.settings.connect_enabled,
         }
@@ -827,6 +853,7 @@ def _keepalive_round(registry: Accounts, failed: dict[str, float]) -> None:
     registry.prune()
     for service in registry.all():
         try:
+            service.renew_sign_in()  # first: a keep-alive with an ended cookie would end the sign-in
             if service.keepalive_due(failed.get(service.account_id)):
                 failed[service.account_id] = service.state.now()
                 service.keepalive()

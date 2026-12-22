@@ -1,5 +1,33 @@
 # Changelog
 
+## [0.10.0] - 2026-12-22
+
+### Added
+
+- Renew the sign-in without the person: Uber's two sites want a new cookie every 30 days, and the server now fetches it through Uber's own sign-on from ten days before, for as long as the sign-in itself lasts (some 180 days so far). The new cookies are saved only once both sites accepted them for the same rider. `uber_status` shows `sign_in_renewed_at`.
+
+### Fixed
+
+- A server that was off when a site's cookie ran out renews it before its first question instead of ending the sign-in.
+- `sign_in_expiry` and `cookie_expiry` no longer count the cookie of an Uber site the server does not use.
+
+### Upgrade
+
+- Action required: none.
+- Rollback: compatible with 0.9.0. The session file keeps its format, and renewed cookies keep working; 0.9.0 only stops renewing them.
+
+## [0.9.1] - 2026-12-22
+
+### Fixed
+
+- Move to signin-window 1.0: a sign-in is no longer lost when a reply is lost, or blocked when the server restarts during it.
+- The login service cancels a sign-in window that nobody has followed for two minutes, so a crash no longer blocks the next sign-in until the time limit.
+
+### Upgrade
+
+- Action required: None.
+- Rollback: compatible with the previous version.
+
 ## [0.9.0] - 2026-12-22
 
 ### Security

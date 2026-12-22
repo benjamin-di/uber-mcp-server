@@ -55,6 +55,9 @@ operation the way [docs/uber-web-api.md](docs/uber-web-api.md) describes. Fixtur
   configuration and preserve them on rollback. A reconnect is verified in staging before replacing accepted
   credentials. Disconnect never removes booking history, cancels a ride or resets budgets. OIDC control-plane
   traffic is confined to the configured issuer and never widens Uber's data-plane host or operation allowlist.
+- A sign-in renews itself (`Uber.renew`): plain page requests to Uber's two sites and `auth.uber.com` between them, only
+  with a sign-in the person did and Uber still knows. It never submits anything, follows no other host, works on a copy
+  and saves only cookies both sites accepted for the same rider. When Uber shows its sign-in page, a person signs in.
 - Tool results never carry exception text or cookies; errors use the fixed `NEXT_STEP` table in `errors.py`. Logs
   never carry tool arguments (places), cookie values or Uber's error text.
 - `operations.json` holds Uber's own GraphQL documents, refreshed with `scripts/sync-operations.py`; never hand-write

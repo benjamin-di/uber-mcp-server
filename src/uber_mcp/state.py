@@ -149,6 +149,16 @@ class StateStore:
         op, e = max(errors.items(), key=lambda item: item[1]["at"])
         return {"code": e["code"], "at": iso(e["at"]), "tool": op}
 
+    def claim(self, key: str, generation: Any, wait: float) -> str | None:
+        """Take the next try at ``key`` for all processes: None when it is ours, else how the last one ended."""
+        with self._change():
+            last = self._data.get(key)
+            now = self._clock()
+            if isinstance(last, dict) and last.get("generation") == generation and now - last.get("at", 0) < wait:
+                return str(last.get("result") or "failed")
+            self._data[key] = {"at": now, "generation": generation, "result": "failed"}  # until it succeeds
+            return None
+
     # -- records --------------------------------------------------------------------------
 
     def record(self, key: str, value: Any) -> None:
