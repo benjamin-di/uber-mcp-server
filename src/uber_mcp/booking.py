@@ -19,7 +19,7 @@ import os
 import secrets
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -578,16 +578,17 @@ class Booking:
             amount = f"up to about {amount} (the meter decides)"
         elif price["kind"] != "fixed":
             amount = f"about {amount} (an estimate)"
+        way = [("pickup", p["pickup"]), *(("stop", s) for s in p.get("stops") or []), ("dropoff", p["dropoff"])]
         when = f" for {p['when']['pickup_at']} ({p['when']['timezone']})" if kind == "rs" else " now"
         places = []
-        for side in ("pickup", "dropoff"):
-            raw = p[side]
+        for _, raw in way:
             text = ", ".join(str(raw[k])[:120] for k in ("addressLine1", "addressLine2") if raw.get(k))
             at = raw["coordinate"]  # always: two terminals can share an address
             places.append(f"{text} ({at['latitude']}, {at['longitude']})")
+        via = "".join(f"via {place} " for place in places[1:-1])
         return (
             f"{'Reserve' if kind == 'rs' else 'Request'} {str(p.get('option_name') or 'this Uber ride')[:80]}{when}: "
-            f"{amount}, from {places[0]} to {places[1]}, paid with {str(p['payment']['method']['name'])[:80]}?"
+            f"{amount}, from {places[0]} {via}to {places[-1]}, paid with {str(p['payment']['method']['name'])[:80]}?"
         )
 
     def decline(self, kind: str, confirm: str) -> bool:
@@ -600,9 +601,16 @@ class Booking:
             return True
 
     @staticmethod
-    def ride_inputs(pickup: str, dropoff: str, option: str, payment: str | None) -> dict[str, str]:
-        return {"pickup": pickup.strip(), "dropoff": dropoff.strip(), "option": option.strip(),
-                "payment": (payment or "").strip()}  # fmt: skip
+    def ride_inputs(
+        pickup: str, dropoff: str, option: str, payment: str | None, stops: list[str] | None = None
+    ) -> dict[str, str]:
+        """What a confirm must repeat. Stops are bound as part of the drop-off, which keeps the ledger's shape. The
+        space before them is on purpose: every version strips the drop-off it is given, so no text can stand for
+        stops, and a version that does not know them cannot confirm the ride without them."""
+        end = dropoff.strip()
+        if stops:
+            end = " " + json.dumps({"stops": [str(s).strip() for s in stops], "dropoff": end})
+        return {"pickup": pickup.strip(), "dropoff": end, "option": option.strip(), "payment": (payment or "").strip()}
 
     def _enabled(self) -> tuple[Money, Money]:
         if not self.settings.booking_enabled or self.settings.max_fare is None or self.settings.max_fare_24h is None:
@@ -701,10 +709,17 @@ class Booking:
                 },
             )
 
-    def _quote(self, pickup: dict[str, Any], dropoff: dict[str, Any], payment: dict[str, Any], choice: str) -> dict:
+    def _quote(
+        self,
+        pickup: dict[str, Any],
+        dropoff: dict[str, Any],
+        payment: dict[str, Any],
+        choice: str,
+        stops: Sequence[dict[str, Any]] = (),
+    ) -> dict:
         quoted_at = time.time()
         found = rides.options(
-            self.uber.graphql("Products", rides.products_variables(pickup, dropoff, payment)), quoted_at
+            self.uber.graphql("Products", rides.products_variables(pickup, dropoff, payment, stops)), quoted_at
         )
         if not found:
             raise UberError("no_rides")
@@ -716,26 +731,39 @@ class Booking:
     # -- request ----------------------------------------------------------------------------------------------
 
     def request(
-        self, pickup: str, dropoff: str, option: str, payment: str | None, confirm: str | None
+        self,
+        pickup: str,
+        dropoff: str,
+        option: str,
+        payment: str | None,
+        confirm: str | None,
+        stops: list[str] | None = None,
     ) -> dict[str, Any]:
         self.uber.session.connection.require_active()
         with self.ledger.action():
             try:
-                return self._request(pickup, dropoff, option, payment, confirm)
+                return self._request(pickup, dropoff, option, payment, confirm, stops)
             except OSError:
                 raise self._storage_error(confirm) from None
 
     def _request(
-        self, pickup: str, dropoff: str, option: str, payment: str | None, confirm: str | None
+        self,
+        pickup: str,
+        dropoff: str,
+        option: str,
+        payment: str | None,
+        confirm: str | None,
+        stops: list[str] | None,
     ) -> dict[str, Any]:
-        inputs = self.ride_inputs(pickup, dropoff, option, payment)
+        inputs = self.ride_inputs(pickup, dropoff, option, payment, stops)
         if confirm is not None:
             replay = self._replay(confirm, "rq", inputs)
             if replay is not None:
                 return replay
         if confirm is None:
             per_ride, per_24h = self._enabled()
-            return self._preview(inputs, per_ride, per_24h)
+            way = (pickup, stops, dropoff)
+            return self._preview(inputs, per_ride, per_24h, way=way)
         pending = None
         try:
             per_ride, per_24h = self._enabled()
@@ -744,7 +772,7 @@ class Booking:
                 self.ledger.audit("request", "refused", reason="confirm_invalid")
                 raise UberError("confirm_invalid")
             self._no_active_trip()
-            pick_up, drop_off = pending["pickup"], pending["dropoff"]
+            pick_up, on_the_way, drop_off = pending["pickup"], pending.get("stops") or [], pending["dropoff"]
             if not pending.get("payment"):
                 raise UberError("confirm_invalid")
             self.account.user(fresh=True)
@@ -753,7 +781,7 @@ class Booking:
                 pay["method"].get(k) != pending["payment"]["method"].get(k) for k in ("id", "type", "name")
             ):
                 raise UberError("terms_changed")
-            fresh = self._quote(pick_up, drop_off, pay, pending["option_id"])
+            fresh = self._quote(pick_up, drop_off, pay, pending["option_id"], on_the_way)
             approved = pending["price"]
             fresh_price = fresh["price"]
             if (
@@ -762,7 +790,7 @@ class Booking:
                 or fresh_price.get("kind") != approved.get("kind")
             ):
                 again = self._preview(
-                    inputs, per_ride, per_24h, resolved=(pick_up, drop_off), quoted=fresh, payment=pay
+                    inputs, per_ride, per_24h, resolved=(pick_up, on_the_way, drop_off), quoted=fresh, payment=pay
                 )
                 self.ledger.audit("request", "refused", reason="price_rose", approved=approved["cents"],
                                   fresh=fresh_price.get("cents"))  # fmt: skip
@@ -788,7 +816,7 @@ class Booking:
         quote = fresh["_quote"]
         variables = {
             "capacity": quote.get("capacity") or 1,
-            "destinations": [trip_location(drop_off)],
+            "destinations": [trip_location(place) for place in (*on_the_way, drop_off)],
             "locationSource": "SEARCH",
             "meta": quote["meta"],
             "origin": {"location": trip_location(pick_up)},
@@ -814,7 +842,12 @@ class Booking:
             authorization={"cents": fresh["price"]["cents"], "currency": fresh["price"]["currency"]},
             caps=(per_ride, per_24h),
         )
-        out = {"requested": True, "ride": rides.public(fresh), "status": None, **rides.trip_view(pick_up, drop_off)}
+        out = {"requested": True, "ride": rides.public(fresh), "status": None}
+        out.update(rides.trip_view(pick_up, drop_off, on_the_way))
+        if on_the_way:
+            out["next_step"] = (
+                "Check with uber_ride_status that Uber lists every stop; the person can fix it in the app."
+            )
         return self._perform(confirm, variables, out, deadline=quote["expires_at"])
 
     def _storage_error(self, token):
@@ -917,20 +950,21 @@ class Booking:
         per_ride: Money,
         per_24h: Money,
         *,
-        resolved: tuple[dict[str, Any], dict[str, Any]] | None = None,
+        way: tuple[str, list[str] | None, str] | None = None,
+        resolved: tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any]] | None = None,
         quoted: dict[str, Any] | None = None,
         payment: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         if resolved is None:
             self._no_active_trip()
-            pick_up = self.places.resolve(inputs["pickup"], "PICKUP")
-            drop_off = self.places.resolve(inputs["dropoff"], "DROPOFF", self._point(pick_up["raw"]))
-            resolved = (pick_up["raw"], drop_off["raw"])
-            matches = {"pickup": pick_up, "dropoff": drop_off}
+            assert way is not None
+            start, on_the_way, end = self.places.resolve_way(*way)
+            resolved = (start["raw"], [stop["raw"] for stop in on_the_way], end["raw"])
+            matches = {"pickup": start, **{f"stop_{n}": s for n, s in enumerate(on_the_way, 1)}, "dropoff": end}
         else:
             matches = {}
         pay = payment or self.account.payment(inputs["payment"] or None)
-        option = quoted or self._quote(resolved[0], resolved[1], pay, inputs["option"])
+        option = quoted or self._quote(resolved[0], resolved[2], pay, inputs["option"], resolved[1])
         self._within_caps(option["price"], per_ride, per_24h)
         price = option["price"]
         token = self.ledger.add_pending(
@@ -939,7 +973,8 @@ class Booking:
                 "inputs": inputs,
                 "payment": pay,
                 "pickup": resolved[0],
-                "dropoff": resolved[1],
+                **({"stops": resolved[1]} if resolved[1] else {}),
+                "dropoff": resolved[2],
                 "option_id": option["id"],
                 "option_name": option.get("name"),
                 "price": {"cents": price["cents"], "currency": price["currency"], "kind": price["kind"]},
@@ -950,7 +985,7 @@ class Booking:
             "confirm_token": token,
             "token_expires_in_s": 600,
             "ride": rides.public(option),
-            **rides.trip_view(*resolved),
+            **rides.trip_view(resolved[0], resolved[2], resolved[1]),
             "payment": pay["method"]["name"],
             "caps": self.caps(brief=True),
             "next_step": (

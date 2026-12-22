@@ -68,11 +68,11 @@ These commands run the latest release from PyPI ([`uber-mcp`](https://pypi.org/p
 | Tool | What it does |
 |---|---|
 | `uber_places(query, near)` | No query: your saved places (Home and any you named, with their labels). With a query: Uber's place search around `near` (`lat,lng` or a saved place's label), else around Uber's guess of your position. Each place has an `id` (a Google place id), a name, an address and, for airports, the terminals per airline. |
-| `uber_ride_options(pickup, dropoff, payment, pickup_at, timezone)` | Every ride option Uber offers for the trip right now: name, tier, seats, live `price`, pickup ETA, arrival time and badges, with the pickup and drop-off as Uber matched them (`*_matched_by`, and `*_alternatives` for a free-text match), `quote_expires_at`, the payment method and the server's booking caps. Read-only. |
+| `uber_ride_options(pickup, dropoff, payment, pickup_at, timezone, stops)` | Every ride option Uber offers for the trip right now: name, tier, seats, live `price`, pickup ETA, arrival time and badges, with the pickup and drop-off as Uber matched them (`*_matched_by`, and `*_alternatives` for a free-text match), `quote_expires_at`, the payment method and the server's booking caps. Read-only. |
 | `uber_reserve_ride(pickup, dropoff, option, pickup_at, timezone, payment, confirm)` | Preview a native future reservation; after approval, call again with **only** `confirm`. See [Reserve](#reserve-a-future-ride). |
 | `uber_reservation(id)` | Read Uber's reservation status, exact pickup time and zone, driver assignment and eventual trip ID. |
 | `uber_cancel_reservation(id, confirm)` | Preview the fee for this reservation; after approval, cancel with the same ID and token. |
-| `uber_request_ride(pickup, dropoff, option, payment, confirm)` | Without `confirm`: a preview (the ride, a fresh price, the places, the payment method, the caps) and a `confirm_token`; nothing is booked. With `confirm` (after the person's yes, same arguments): books it, unless the price rose or a cap would be passed. |
+| `uber_request_ride(pickup, dropoff, option, payment, confirm, stops)` | Without `confirm`: a preview (the ride, a fresh price, the places, the payment method, the caps) and a `confirm_token`; nothing is booked. With `confirm` (after the person's yes, same arguments): books it, unless the price rose or a cap would be passed. |
 | `uber_ride_status(wait_seconds 0..45, last_phase)` | The current ride with separate pickup and destination arrival estimates, when checked, driver (name, rating), car/plate, PIN, fare and stops. `active` is false when there is none. With `wait_seconds` it answers as soon as the ride moves on ([Following a ride](#following-a-ride)). |
 | `uber_cancel_ride(confirm)` | Without `confirm`: the ride and Uber's cancellation notice (any fee) with a `confirm_token`; nothing is cancelled. With `confirm`: cancels that ride. |
 | `uber_trips(limit 1..20, cursor, include_details, timezone)` | Upcoming (first page) and past trips, newest first. Optional past-ride details include category, receipt vehicle, route and times. Pages back with `next_cursor`. |
@@ -110,6 +110,13 @@ offset; assistants can present them in the rider's local time. These are changin
 call. Missing estimates are omitted, not replaced by zero; a genuine zero estimate does not prove arrival.
 Uber's hidden or next-stop estimates are not labelled as final-destination arrivals. Nothing polls in the background
 and no notifications are sent. Existing `pickup_eta` and `arrive_at` aliases now appear only in their applicable phase.
+
+### Stops on the way
+
+"Home, then the school, then the airport": pass up to four places as `stops`, in order, to `uber_ride_options` and
+`uber_request_ride`. The price is for the whole way, the preview lists every stop, and the approval covers exactly
+these stops in this order. Stops work for a ride now; for Reserve use the Uber app. The request is built as Uber's web
+app builds it; after booking, check with `uber_ride_status` that Uber lists every stop.
 
 ### Following a ride
 

@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.11.0] - 2026-12-22
+
+### Added
+
+- Rides with stops on the way: `uber_ride_options` and `uber_request_ride` take up to four `stops`, in order. The price is for the whole way, the preview lists every stop, and the approval covers exactly these stops. The request is built as Uber's web app builds it; after booking, check with `uber_ride_status` that Uber lists every stop. Reserve does not take stops yet and says so.
+
+### Upgrade
+
+- Action required: none.
+- Rollback: compatible with 0.10.0. It reads the same booking file, and refuses a pending approval with stops instead of booking the ride without them.
+
 ## [0.10.0] - 2026-12-22
 
 ### Added

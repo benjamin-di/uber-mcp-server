@@ -24,6 +24,7 @@ NEAR_TTL = 3600  # the rider's approximate position (Uber's own guess) is re-rea
 SAVED_TTL = 600
 # A place just looked up is the same place in the preview and the booking that follow.
 LOOKUP_TTL, LOOKUPS = 600, 64
+MAX_STOPS = 4  # before the drop-off: Uber's web app takes five destinations
 
 
 def coordinate(lat: float, lng: float) -> dict[str, float]:
@@ -251,6 +252,18 @@ class Places:
             city = here.get("name")
         key = ("text", text.casefold(), kind, near["latitude"], near["longitude"], city is not None)
         return self._remember(key, lambda: self._first_hit(text, kind, near, city))
+
+    def resolve_way(
+        self, pickup: str, stops: list[str] | None, dropoff: str
+    ) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any]]:
+        """The pickup, each stop in order and the drop-off, all but the first searched around the pickup."""
+        stops = stops or []
+        if len(stops) > MAX_STOPS or not all(isinstance(s, str) and 0 < len(s.strip()) <= 200 for s in stops):
+            raise invalid(f"stops must be at most {MAX_STOPS} places of 1-200 characters")
+        start = self.resolve(pickup, "PICKUP")
+        c = start["raw"]["coordinate"]
+        near = {"latitude": c["latitude"], "longitude": c["longitude"]}
+        return start, [self.resolve(s, "DROPOFF", near) for s in stops], self.resolve(dropoff, "DROPOFF", near)
 
     def _first_hit(self, text: str, kind: str, near: dict[str, float], city: Any) -> dict[str, Any]:
         hits = self.search(text, near, kind)

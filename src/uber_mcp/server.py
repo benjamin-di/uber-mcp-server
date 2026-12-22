@@ -46,7 +46,7 @@ from .connections import Connections, ConnectionsConfig
 from .errors import AGENT_INPUT_CODES, DECISION_CODES, TRANSIENT, UberError
 from .identity import build_identity
 from .logs import ToolCallLog, stamp_handlers, uvicorn_log_config
-from .places import Places, matched, view
+from .places import MAX_STOPS, Places, matched, view
 from .session import Session
 from .state import StateStore, iso
 from .uber import PARTIAL, Transport, Uber
@@ -182,15 +182,21 @@ class UberService:
         return {"results": [view(h) for h in hits]}
 
     def ride_options(
-        self, pickup: str, dropoff: str, payment: str | None, pickup_at: str | None = None, timezone: str | None = None
+        self,
+        pickup: str,
+        dropoff: str,
+        payment: str | None,
+        pickup_at: str | None = None,
+        timezone: str | None = None,
+        stops: list[str] | None = None,
     ) -> dict[str, Any]:
+        if stops and pickup_at is not None:
+            raise UberError("invalid_argument", "stops work for a ride now, not yet for Reserve; use the Uber app")
         if (pickup_at is None) != (timezone is None):
             raise UberError("invalid_argument", "pickup_at and timezone go together")
         when = reservations.pickup_time(pickup_at, timezone) if pickup_at is not None else None
-        pick_up = self.places.resolve(pickup, "PICKUP")
-        start = pick_up["raw"]["coordinate"]
-        drop_off = self.places.resolve(dropoff, "DROPOFF", {"latitude": start["latitude"],
-                                                             "longitude": start["longitude"]})  # fmt: skip
+        pick_up, on_the_way, drop_off = self.places.resolve_way(pickup, stops, dropoff)
+        between = [stop["raw"] for stop in on_the_way]
         pay = self.account.payment(payment)
         if when is not None:
             quote = reservations.Reservations(self.uber).quote(pick_up["raw"], drop_off["raw"], pay, when)
@@ -207,19 +213,21 @@ class UberService:
             return out_reserve
         quoted_at = time.time()
         found = rides.options(
-            self.uber.graphql("Products", rides.products_variables(pick_up["raw"], drop_off["raw"], pay)), quoted_at
+            self.uber.graphql("Products", rides.products_variables(pick_up["raw"], drop_off["raw"], pay, between)),
+            quoted_at,
         )
         if not found:
             raise UberError("no_rides")
         expires = min((o["_quote"]["expires_at"] for o in found if o.get("price")), default=quoted_at)
         out: dict[str, Any] = {
-            **rides.trip_view(pick_up["raw"], drop_off["raw"]),
+            **rides.trip_view(pick_up["raw"], drop_off["raw"], between),
             "options": [rides.public(o) for o in found],
             "quoted_at": iso(quoted_at),
             "quote_expires_at": iso(expires),
             "payment": pay["method"]["name"],
             "booking": self.booking.caps(brief=True),
             **matched("pickup", pick_up),
+            **{k: v for n, stop in enumerate(on_the_way, 1) for k, v in matched(f"stop_{n}", stop).items()},
             **matched("dropoff", drop_off),
             **self._sign_in_notice(),
         }
@@ -283,9 +291,15 @@ class UberService:
     # -- money tools ------------------------------------------------------------------------------------------
 
     def request_ride(
-        self, pickup: str, dropoff: str, option: str, payment: str | None, confirm: str | None
+        self,
+        pickup: str,
+        dropoff: str,
+        option: str,
+        payment: str | None,
+        confirm: str | None,
+        stops: list[str] | None = None,
     ) -> dict[str, Any]:
-        return self.booking.request(pickup, dropoff, option, payment, confirm)
+        return self.booking.request(pickup, dropoff, option, payment, confirm, stops)
 
     def cancel_ride(self, confirm: str | None) -> dict[str, Any]:
         return self.booking.cancel(confirm)
@@ -661,13 +675,18 @@ def create_server(
         timezone: Annotated[
             str | None, Field(max_length=80, description="For Reserve: pickup's IANA timezone, matching pickup_at")
         ] = None,
+        stops: Annotated[
+            list[str] | None, Field(max_length=MAX_STOPS, description="Places on the way, in order (ride now only)")
+        ] = None,
     ) -> dict[str, Any]:
         """Every ride option Uber offers for this trip right now: name, tier, seats, live price (fixed upfront
         price, or a range for a metered taxi), pickup ETA and arrival time, with the pickup and drop-off as Uber
         matched them (check them; free-text matches list alternatives). For a future pickup supply pickup_at AND
         timezone: returns native Reserve prices and terms, never current fares. Read-only; use uber_request_ride
         for now, uber_reserve_ride for future pickup."""
-        return await call("uber_ride_options", UberService.ride_options, pickup, dropoff, payment, pickup_at, timezone)
+        return await call(
+            "uber_ride_options", UberService.ride_options, pickup, dropoff, payment, pickup_at, timezone, stops
+        )
 
     @mcp.tool(title="Request a ride", annotations=MONEY)
     async def uber_request_ride(
@@ -685,13 +704,14 @@ def create_server(
                 description="The preview's confirm_token, only after the person said yes to that exact preview",
             ),
         ] = None,
+        stops: Annotated[list[str] | None, Field(max_length=MAX_STOPS, description="As for uber_ride_options")] = None,
     ) -> dict[str, Any]:
         """Request a real Uber ride, in two calls. Without confirm: a preview with the current price, the places,
         the payment method and a confirm_token; nothing is booked. With confirm (after the person's explicit yes to
         that preview, same arguments): books it, unless the price rose (a fresh preview comes back instead) or a
         cap would be passed. Sends a car and charges the payment method."""
-        binding = {"inputs": Booking.ride_inputs(pickup, dropoff, option, payment)}
-        work = (UberService.request_ride, pickup, dropoff, option, payment, confirm)
+        binding = {"inputs": Booking.ride_inputs(pickup, dropoff, option, payment, stops)}
+        work = (UberService.request_ride, pickup, dropoff, option, payment, confirm, stops)
         return await confirmed("uber_request_ride", ctx, "rq", confirm, binding, *work)
 
     @mcp.tool(title="Reserve a future ride", annotations=MONEY)

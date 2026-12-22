@@ -87,7 +87,9 @@ page instead. Uber's payments site has a `csid` too, which the server does not n
 `is3p`), `capacity`, `origin.location` and `destinations` as Uber's own location objects (`addressLine1`,
 `addressLine2`, `coordinate`, `id`, `provider`, `source`), `locationSource: SEARCH`, `type: ON_DEMAND` and the payment
 (`paymentProfileUUID`, `paymentMethodDisplayName`, `profileTokenType`, `profileType`, `profileUUID`,
-`useCredits: false`). It answers `tripRequest.uuid` (the trip) or `errorCode` and `errorKey`.
+`useCredits: false`). Stops go before the drop-off in `destinations`, in order, as the same location objects (the web app
+takes five destinations in all; its `waypointSpecs` only carry courier tasks and a note to the driver); `Products` takes
+their coordinates the same way and prices the whole way. It answers `tripRequest.uuid` (the trip) or `errorCode` and `errorKey`.
 
 Some accounts (seen in India) have an explicit empty `currentUser.profiles` list (`[]`). For them `m.uber.com` still
 prices and books on-demand rides by sending `profileType: "Personal"` with `profileUUID: ""` (`TripRequest` rejects a

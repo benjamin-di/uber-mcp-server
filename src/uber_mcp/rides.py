@@ -12,6 +12,7 @@ import json
 import math
 import re
 import time
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
@@ -143,11 +144,13 @@ def profile_fields(profile: dict[str, Any] | None) -> dict[str, str]:
     return {"profileType": profile["type"], "profileUUID": profile["uuid"]}
 
 
-def products_variables(pickup: dict[str, Any], dropoff: dict[str, Any], payment: dict[str, Any]) -> dict[str, Any]:
+def products_variables(
+    pickup: dict[str, Any], dropoff: dict[str, Any], payment: dict[str, Any], stops: Sequence[dict[str, Any]] = ()
+) -> dict[str, Any]:
     pay = {"paymentProfileUUID": payment["method"]["id"], **profile_fields(payment["profile"])}
     return {
         "pickup": dict(trip_location(pickup)["coordinate"]),
-        "destinations": [dict(trip_location(dropoff)["coordinate"])],
+        "destinations": [dict(trip_location(place)["coordinate"]) for place in (*stops, dropoff)],
         "includeRecommended": False,
         "isHcv": False,
         **pay,
@@ -155,8 +158,11 @@ def products_variables(pickup: dict[str, Any], dropoff: dict[str, Any], payment:
     }
 
 
-def trip_view(pickup: dict[str, Any], dropoff: dict[str, Any]) -> dict[str, Any]:
-    return {"pickup": view(pickup, airlines=False), "dropoff": view(dropoff, airlines=False)}
+def trip_view(pickup: dict[str, Any], dropoff: dict[str, Any], stops: Sequence[dict[str, Any]] = ()) -> dict[str, Any]:
+    out: dict[str, Any] = {"pickup": view(pickup, airlines=False)}
+    if stops:
+        out["stops"] = [view(stop, airlines=False) for stop in stops]
+    return {**out, "dropoff": view(dropoff, airlines=False)}
 
 
 # -- the live ride --------------------------------------------------------------------------------------------
