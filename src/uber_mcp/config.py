@@ -53,6 +53,7 @@ class Settings:
     login_url: str | None = None  # the login service (uber_login) for `uber-mcp admin login`
     login_token: str | None = field(default=None, repr=False)
     login_view_url: str = "http://localhost:8766"  # where the person opens the sign-in window (through ssh)
+    person_confirms: bool = False  # every confirm must be approved by the person in the client's own prompt
     default_account: str = "default"  # the id of the account kept right in state_dir
     trusted_account_header: str | None = None  # set by the operator's authenticating proxy (accounts)
     public_url: str | None = None  # where people reach this server; enables uber_connect's sign-in links (connect)
@@ -93,6 +94,7 @@ class Settings:
             session_key=_key(env),
             max_fare=_money(env, "UBER_MAX_FARE"),
             max_fare_24h=_money(env, "UBER_MAX_FARE_24H"),
+            person_confirms=_flag(env, "UBER_PERSON_CONFIRMS"),
             login_url=_internal_url(env),
             login_token=(env.get("UBER_LOGIN_TOKEN") or "").strip() or None,
             login_view_url=(env.get("UBER_LOGIN_VIEW_URL") or "http://localhost:8766").strip().rstrip("/"),
@@ -175,6 +177,13 @@ def _public_url(env: Mapping[str, str]) -> str | None:
     ):
         raise ConfigError("UBER_PUBLIC_URL must look like https://example.com/uber (no query or fragment)")
     return raw
+
+
+def _flag(env: Mapping[str, str], name: str) -> bool:
+    raw = (env.get(name) or "").strip().lower()
+    if raw not in {"", "0", "1", "false", "true"}:
+        raise ConfigError(f"{name} must be 1 or 0")  # never guess about a safety setting
+    return raw in {"1", "true"}
 
 
 def _int(env: Mapping[str, str], name: str, default: int, minimum: int, maximum: int) -> int:

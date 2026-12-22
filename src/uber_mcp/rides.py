@@ -7,6 +7,7 @@ is its high end. ``reserve_only`` options can only be booked ahead in the Uber a
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -20,6 +21,7 @@ from .places import trip_location, view
 
 QUOTE_FALLBACK = 180  # seconds a quote is assumed to hold when Uber does not say
 MONEY = re.compile(r"\d[\d,]*(?:\.\d+)?")
+DASH = re.compile("[-\u2013\u2014]")
 
 
 def iso(ts: float | None) -> str | None:
@@ -47,7 +49,7 @@ def price(product: dict[str, Any], fare: dict[str, Any]) -> dict[str, Any]:
     numbers = MONEY.findall(display)
     if upfront:
         kind = "fixed"
-    elif len(numbers) >= 2 and "-" in display:
+    elif len(numbers) >= 2 and DASH.search(display):
         kind = "range"
     else:
         kind = "estimate"
@@ -238,12 +240,29 @@ def live_trip(trip: dict[str, Any], now: float | None = None) -> dict[str, Any]:
     return {k: v for k, v in out.items() if v is not None}
 
 
-def status_view(status: dict[str, Any]) -> dict[str, Any]:
+def phase(state: Any, trip: dict[str, Any] | None, idle: bool) -> str | None:
+    """Changes when the ride moves on (driver found or replaced, arrived, under way); estimates do not change it."""
+    if trip is None:
+        return None if idle else str(state)
+    driver, vehicle = trip.get("driver") or {}, trip.get("vehicle") or {}
+    who = json.dumps([trip["uuid"], driver.get("uuid"), driver.get("name"), vehicle.get("licensePlate")])
+    pickup = arrivals(trip, 0)["pickup_arrival"]["state"]
+    return f"{trip.get('clientStatus')}.{pickup}.{hashlib.sha256(who.encode()).hexdigest()[:8]}"
+
+
+def status_view(status: dict[str, Any], partial: bool = False) -> dict[str, Any]:
+    """The ride now. ``active`` is false only on Uber's word (idle, and a trip that was read and is null); with neither
+    that nor a ride it is left out: someone checking an uncertain booking must not be told there is none."""
     trip = status.get("trip")
+    idle = status.get("clientStatus") == "Looking" and "trip" in status and trip is None and not partial
+    trip = trip if isinstance(trip, dict) and trip.get("uuid") else None
     last = status.get("lastRequest") or {}
+    state = status.get("clientStatus")
     out = {
-        "state": status.get("clientStatus"),
-        "trip": live_trip(trip) if isinstance(trip, dict) and trip.get("uuid") else None,
+        "active": True if trip else False if idle else None,
+        "state": state,
+        "phase": phase(state, trip, idle),
+        "trip": live_trip(trip) if trip else None,
         "last_request": last.get("message") or None,
     }
     return {k: v for k, v in out.items() if v is not None}

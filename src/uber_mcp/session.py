@@ -38,6 +38,7 @@ MAGIC, NONCE, AAD = b"UBERS1", 12, b"uber-mcp session"
 COOKIE_NAME = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]{1,256}\Z")
 # Cookies that say how long the sign-in lasts (status shows the soonest expiry of each).
 AUTH_COOKIES = ("sid", "csid", "jwt-session")
+EXPIRES_SOON = 5 * 86400
 
 
 def uber_domain(domain: str) -> bool:
@@ -422,6 +423,8 @@ class Session:
             for name in AUTH_COOKIES:
                 times = [c["expires"] for c in held.cookies if c["name"] == name and c["expires"]]
                 expiry[name] = min(times) if times else None
+            # jwt-session is renewed on reads; the others have only been seen to end when a new sign-in replaces them.
+            ends = min((expiry[n] for n in ("sid", "csid") if expiry[n]), default=None)
             return {
                 "signed_in": held.state == "live",
                 "state": held.state,
@@ -431,6 +434,8 @@ class Session:
                 "verified_at": held.verified_at,
                 "dead_at": held.dead_at,
                 "cookie_expiry": expiry,
+                "sign_in_ends": ends,
+                "sign_in_ends_soon": ends is not None and ends - self._clock() < EXPIRES_SOON,
             }
 
 

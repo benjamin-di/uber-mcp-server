@@ -164,3 +164,22 @@ def test_upcoming_reservations_are_not_looked_up_as_past_trips(service, fake):
     fake.override["Activities"] = {"data": data}
     page = service.trip_list(5, None, True)
     assert page["upcoming"][0]["reservation_id"] == fx.TRIP and "GetTrip" not in fake.ops()
+
+
+def test_an_itemised_receipt_is_opt_in(service, fake):
+    assert "receipt" not in service.trip_details(fx.TRIP) and "GetReceipt" not in fake.ops()
+    bill = service.trip_details(fx.TRIP, include_receipt=True)["receipt"]
+    assert bill == {
+        "available": True,
+        "total": "XX$50.00",
+        "items": [{"label": "Trip fare", "amount": "XX$42.00"}, {"label": "Bridge & tunnel", "amount": "XX$8.00"}],
+        "payments": [{"method": "Visa 0000", "amount": "XX$50.00", "when": "1/1/26 9:21 AM"}],
+    }
+
+
+def test_a_trip_without_a_receipt_and_an_unreadable_one_differ(service, fake):
+    fake.override["GetReceipt"] = {"data": {"getReceipt": {"receiptData": ""}}}
+    assert service.trip_details(fx.TRIP, include_receipt=True)["receipt"] == {"available": False}
+    fake.override["GetReceipt"] = {"data": {"getReceipt": {"receiptData": "<p>Total: XX$50.00</p>"}}}
+    with pytest.raises(UberError, match="schema_changed"):
+        service.trip_details(fx.TRIP, include_receipt=True)

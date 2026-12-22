@@ -11,7 +11,8 @@ operation ID, the immutable approved payload, the original operation time, exact
 payment, authorization and initial unknown outcome. Request uncertainty holds the authorized fare.
 Acceptance transfers that hold to booked spend once, at the original operation time. On-demand
 spend and holds contribute while `at > now - 24 hours`; the operation and its replay result remain
-available after that window. Reserve's unresolved holds retain their existing lifetime rule.
+available for 48 hours after a request is settled (for one an operator resolves, from then), and then leave the ledger with the places they hold (repeating the
+token answers `confirm_invalid`). Unresolved attempts and cancellations stay. Reserve's unresolved holds retain their existing lifetime rule.
 
 Only a demonstrated failure before entering the provider opener proves non-submission. After that
 boundary, transport failures, remote authentication errors, generic GraphQL errors, partial data,

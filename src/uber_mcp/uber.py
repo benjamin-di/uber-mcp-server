@@ -42,6 +42,7 @@ READ_OPERATIONS = {
     "Activities": "riders",
     "CurrentUserRidersWeb": "riders",
     "GetArrears": "riders",
+    "GetReceipt": "riders",
     "GetTrip": "riders",
     "CancellationInformation": "rides",
     "GetStatus": "rides",
@@ -54,9 +55,12 @@ READ_OPERATIONS = {
 MONEY_OPERATIONS = {"TripRequest": "rides", "TripCancel": "rides"}
 SIGNED_OUT_CODES = frozenset({"unauthorized", "unauthenticated", "UNAUTHENTICATED", "UNAUTHORIZED"})
 SCHEMA_CODES = frozenset({"GRAPHQL_VALIDATION_FAILED", "GRAPHQL_PARSE_FAILED", "BAD_USER_INPUT"})
-MIN_INTERVAL, JITTER, QUEUE_WAIT = 0.8, 0.4, 30.0  # about one request a second, one at a time
+# One request at a time. A question needs several in a row (find two places, resolve them, price the trip), so up to
+# BURST may follow each other closely, as the web app's own do; sustained use stays at one per REFILL seconds.
+BURST, REFILL, GAP, JITTER, QUEUE_WAIT = 8, 1.0, 0.1, 0.15, 30.0
 MAX_BODY = 4 * 1024 * 1024
 TIMEOUT = 25
+PARTIAL = "_partial"  # set on an answer that came with errors: what is missing in it proves nothing
 
 
 def operations() -> dict[str, str]:
@@ -90,6 +94,7 @@ class Transport:
         self._lock = threading.Lock()
         self._sleep, self._monotonic, self._queue_wait = sleep, monotonic, queue_wait
         self._last = -1e9
+        self._tokens, self._filled = float(BURST), monotonic()
         self._opener = opener or (
             lambda jar: urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar), NoRedirects())
         )
@@ -102,10 +107,12 @@ class Transport:
         headers: dict[str, str],
         *,
         deadline: float | None = None,
+        limit: float | None = None,
     ) -> tuple[int, str]:
+        """``deadline``: do not start after it (wall clock). ``limit``: seconds this request may take in all."""
         boundary = [False]
         try:
-            return self._post(jar, url, body, headers, boundary, deadline=deadline)
+            return self._post(jar, url, body, headers, boundary, deadline=deadline, limit=limit)
         except UberError as exc:
             exc.not_submitted = not boundary[0]
             raise
@@ -119,19 +126,19 @@ class Transport:
         boundary: list[bool],
         *,
         deadline: float | None = None,
+        limit: float | None = None,
     ) -> tuple[int, str]:
+        started = self._monotonic()
         host = urllib.parse.urlsplit(url).hostname
         if host not in HOSTS:
             raise UberError("internal_error", log_detail="host not allowlisted")
-        if not self._lock.acquire(timeout=self._queue_wait):
+        if not self._lock.acquire(timeout=self._queue_wait if limit is None else min(self._queue_wait, limit)):
             raise UberError("busy")
         try:
             self.state.check_pause()
             if deadline is not None and time.time() >= deadline:
                 raise UberError("upstream_error", log_detail="quote expired before dispatch")
-            wait = MIN_INTERVAL + random.random() * JITTER - (self._monotonic() - self._last)
-            if wait > 0:
-                self._sleep(wait)
+            self._pace(None if limit is None else limit - (self._monotonic() - started))
             if deadline is not None and time.time() >= deadline:
                 raise UberError("upstream_error", log_detail="quote expired during pacing")
             self.state.take()
@@ -140,8 +147,11 @@ class Transport:
                 opener = self._opener(jar)
                 if deadline is not None and time.time() >= deadline:
                     raise UberError("upstream_error", log_detail="quote expired before open")
+                left = TIMEOUT if limit is None else min(TIMEOUT, limit - (self._monotonic() - started))
+                if left <= 0:
+                    raise UberError("busy", log_detail="no time left before open")
                 boundary[0] = True
-                with opener.open(req, timeout=TIMEOUT) as resp:
+                with opener.open(req, timeout=left) as resp:
                     status, raw = resp.status, resp.read(MAX_BODY + 1)
             except urllib.error.HTTPError as err:
                 status, raw = err.code, err.read(MAX_BODY + 1)
@@ -152,6 +162,7 @@ class Transport:
             finally:
                 self._last = self._monotonic()
             if status == 429:
+                self._tokens = 0.0  # after the pause, start slowly
                 self.state.pause("429")
             signed_out_404 = host == "riders.uber.com" and status == 404
             head = raw[:4096].decode("utf-8", "replace")
@@ -165,12 +176,25 @@ class Transport:
                 and _looks_like_challenge(head)
                 and (text is None or _is_challenge_not_json(text))
             ):
+                self._tokens = 0.0
                 self.state.pause("challenge")
         finally:
             self._lock.release()
         if len(raw) > MAX_BODY or text is None:
             raise UberError("schema_changed", log_detail="body too large")
         return status, text
+
+    def _pace(self, left: float | None = None) -> None:
+        """Wait for this request's turn, or refuse if that takes all the time ``left``; the caller holds the lock."""
+        now = self._monotonic()
+        self._tokens = min(float(BURST), self._tokens + (now - self._filled) / REFILL)
+        self._filled = now
+        wait = max(GAP + random.random() * JITTER - (now - self._last), (1 - self._tokens) * REFILL)
+        if left is not None and max(wait, 0) >= left:
+            raise UberError("busy", log_detail="no time left for this request")
+        if wait > 0:
+            self._sleep(wait)
+        self._tokens -= 1
 
 
 class Uber:
@@ -188,6 +212,7 @@ class Uber:
         money: bool = False,
         strict: bool = False,
         deadline: float | None = None,
+        limit: float | None = None,
     ) -> dict:
         surface = MONEY_OPERATIONS.get(operation) if money else READ_OPERATIONS.get(operation)
         if surface is None or operation not in self.documents:
@@ -214,7 +239,7 @@ class Uber:
             "x-csrf-token": "x",
         }
         try:
-            status, text = self.transport.post(jar, url, body, headers, deadline=deadline)
+            status, text = self.transport.post(jar, url, body, headers, deadline=deadline, limit=limit)
         except UberError as exc:
             if exc.code == "session_expired":
                 self.session.mark("dead", generation)
@@ -282,7 +307,7 @@ class Uber:
             elif user.get("uuid"):
                 self.session.invalidate(generation, rider=expected_rider, dir_ino=dir_ino)
                 raise UberError("session_invalid", log_detail="another rider than the one signed in")
-        return data
+        return {**data, PARTIAL: True} if errors or status != 200 else data
 
 
 def _looks_like_challenge(text: str) -> bool:

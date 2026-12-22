@@ -120,7 +120,7 @@ def test_estimates_refresh_and_can_cross_midnight():
 
 
 def test_no_active_ride_stays_empty_of_estimates(service):
-    assert service.ride_status() == {"state": "Looking"}
+    assert service.ride_status() == {"active": False, "state": "Looking"}
 
 
 def test_mcp_returns_both_stages_in_one_read_only_snapshot(service, fake):

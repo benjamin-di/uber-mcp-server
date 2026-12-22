@@ -8,13 +8,15 @@ from datetime import UTC, datetime
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from . import rides
+from . import rides, trips
 from .errors import UberError
 from .places import trip_location
 from .trips import TRIP_ID
-from .uber import Uber
+from .uber import PARTIAL, Uber
 
 TERMINAL = frozenset({"CANCELED", "CANCELLED", "COMPLETED", "FAILED", "EXPIRED", "UNFULFILLED"})
+CANCELLED = frozenset({"CANCELED", "CANCELLED"})
+ENDED = "TERMINAL"  # Uber's own word for a reservation that is over, without saying how: its trip does
 
 
 def pickup_time(value: str, timezone: str) -> dict[str, Any]:
@@ -148,8 +150,35 @@ class Reservations:
             raise UberError("reservation_not_found")
         return raw
 
-    def details(self, value: str) -> dict:
-        return view(self.raw(value))
+    def settled(self, raw: dict, booked_for: float | None = None) -> tuple[dict, bool]:
+        """The reservation's view with its trip's final status, and whether that trip could be consulted."""
+        status, consulted = self.outcome(raw, booked_for)
+        return view({**raw, "reservationStatus": status}), consulted
+
+    def outcome(self, raw: dict, booked_for: float | None = None) -> tuple[Any, bool]:
+        """How the reservation stands. Uber can call it ACTIVE long after the ride, or over without saying how; then
+        its own trip decides, and only with an outcome that fits the time: no ride completes before its pickup, by
+        Uber's time and, for one booked here, by the time that was booked (``booked_for``).
+        False when the trip could not be read, so asking again may tell more."""
+        status, pickup, job = raw.get("reservationStatus"), raw.get("targetPickupTimeMS"), raw.get("jobUUID")
+        due = not isinstance(pickup, bool) and isinstance(pickup, int | float) and pickup / 1000 < time.time()
+        due = due and (booked_for is None or booked_for < time.time())
+        if status in TERMINAL or (status != ENDED and not due):
+            return status, True
+        if not isinstance(job, str) or not TRIP_ID.fullmatch(job):
+            return status, True
+        try:
+            trip = trips.trip(self.uber, job)
+        except UberError as exc:
+            if exc.code == "invalid_argument":  # Uber knows no such trip: no evidence either way
+                return status, exc.log_detail != PARTIAL
+            if exc.code in ("upstream_error", "schema_changed"):
+                return status, False
+            raise
+        final = trip.get("status")
+        if str(trip.get("id")).lower() != job.lower():
+            return status, True  # another trip's outcome says nothing about this reservation
+        return (final if final in (TERMINAL if due else CANCELLED) else status), True
 
     def cancellation(self, raw: dict) -> dict:
         if not raw.get("jobUUID"):
@@ -188,6 +217,8 @@ def view(raw: dict) -> dict:
     next_step = (
         f"This reservation is {str(status).lower()}."
         if status in TERMINAL
+        else "This reservation is over, but Uber did not say how it ended. Check uber_trips."
+        if status == ENDED
         else "A reservation held by Uber does not guarantee a driver. Check its status before pickup."
     )
     return {

@@ -67,6 +67,7 @@ class FakeUber:
             "Activities": fx.activities,
             "GetTrip": fx.trip,
             "GetArrears": lambda: {"getArrears": {"hasArrears": False, "amountString": None, "tripUUID": None}},
+            "GetReceipt": fx.receipt,
             "RiderCompletedTripsCount": lambda: {"riderCompletedTripsCount": 12},
             "CancellationInformation": lambda: {"cancellationInformation": {"title": "Cancel?", "chargeFee": "XX$0",
                                                                             "messages": ["No fee yet"]}},

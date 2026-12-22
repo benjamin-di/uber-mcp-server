@@ -70,6 +70,13 @@ NEXT_STEP: dict[str, str] = {
         "check uber_ride_status or uber_trips before requesting again; otherwise call again without confirm for a "
         "fresh preview and ask the person."
     ),
+    "person_declined": (
+        "The person did not approve this. Nothing was sent to Uber, and the preview is used up. Ask what they want."
+    ),
+    "person_unreachable": (
+        "This server only acts when the person approves in the app's own prompt, and this app cannot show one. Nothing "
+        "was sent. They can use an app that supports MCP elicitation, or the Uber app."
+    ),
     "trip_active": (
         "A ride is already active on this account. Check uber_ride_status; it must end or be "
         "cancelled before another one is requested."
@@ -124,6 +131,12 @@ NEXT_STEP: dict[str, str] = {
 }
 
 RETRYABLE = frozenset({"busy", "upstream_error", "internal_error"})
+# A read that failed for the moment: nothing was decided or sent, so an approval given before it still stands.
+TRANSIENT = frozenset({"busy", "upstream_error", "blocked"})
+SPENT = (
+    "Nothing was sent to Uber, and this confirm token is used up. Call again without confirm for a fresh preview and "
+    "ask the person."
+)
 AGENT_INPUT_CODES = frozenset(
     {"invalid_argument", "place_not_found", "option_not_found", "payment_not_found", "confirm_invalid"}
 )
@@ -133,6 +146,8 @@ DECISION_CODES = frozenset(
         "over_cap",
         "price_rose",
         "trip_active",
+        "person_declined",
+        "person_unreachable",
         "no_active_trip",
         "booking_disabled",
         "no_rides",
@@ -166,6 +181,9 @@ class UberError(Exception):
         self.detail = detail  # invalid_argument: our validation text; uber_refused: Uber's error key
         self.log_detail = log_detail
         self.extra = extra  # structured, our own (a fresh preview for price_rose, the cap for over_cap)
+        # The approval is used up though nothing reached Uber: "now" by this failure, "earlier" when this repeats it
+        # (its circumstances may have passed). Only a new preview can act.
+        self.spent: str | None = None
 
     def payload(self) -> dict[str, Any]:
         next_step = NEXT_STEP[self.code]
@@ -174,6 +192,8 @@ class UberError(Exception):
         out: dict[str, Any] = {"code": self.code, "next_step": next_step, "retryable": self.code in RETRYABLE}
         if self.code == "uber_refused" and self.detail and UBER_KEY.match(self.detail):
             out["uber_error"] = self.detail
+        if self.spent:
+            out.update(next_step=SPENT if self.spent == "earlier" else f"{next_step} {SPENT}", retryable=False)
         if self.extra:
             out.update(self.extra)
         return out

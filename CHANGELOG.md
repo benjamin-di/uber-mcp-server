@@ -1,5 +1,39 @@
 # Changelog
 
+## [0.9.0] - 2026-12-22
+
+### Security
+
+- Settled ride requests leave `booking.json` after 48 hours, and expired previews within minutes even when nothing else is booked; both hold places. Entries kept by earlier versions are removed on the first run.
+
+### Changed
+
+- Price checks and previews are much faster: up to 8 requests may follow each other closely (sustained use stays at about one a second), and a preview reuses the places the price check just looked up.
+- A confirm that fails for the moment before anything is sent (`busy`, `upstream_error`, `blocked`) keeps its approval usable until it expires. Every check runs again, and a token still books at most once.
+- `uber_trip` and detailed `uber_trips` no longer include `map_image` (kilobytes per trip); ask with `uber_trip(include_map=true)`.
+- Price checks and previews show the caps without the reservation log, which stays in `uber_status` and `uber_account`.
+- Refresh Uber's GraphQL documents.
+
+### Added
+
+- `uber_ride_status(wait_seconds, last_phase)` waits up to 45 seconds and answers as soon as a driver is found, arrives, or the trip starts or ends; `active` says plainly whether there is a ride.
+- `uber_trip(include_receipt=true)` returns the itemised receipt: total, fare lines, fees, tolls and payments.
+- `sign_in_expiry` in `uber_status` names when the sign-in's first lasting cookie ends; from five days before, it and price checks carry a reminder to sign in again.
+- `UBER_PERSON_CONFIRMS=1` makes the server put every confirm to the person in the app's own prompt (MCP elicitation), which a model cannot answer; an app without such prompts cannot book. Off by default.
+- `pickup_searched_around` names the city a free-text pickup was searched in, so a person who is travelling notices a wrong one.
+
+### Fixed
+
+- Repeating a confirm that booked nothing no longer answers "retry in a minute" forever; it says to preview again.
+- Recognise finished reservations: Uber can list one as active a day after the ride and later as `TERMINAL`; the outcome now comes from its trip. Reservations left at `verification_required` by earlier versions are checked again.
+- Recognise price ranges written with an en or em dash.
+- `scripts/sync-operations.py` drops comments, which would have disabled the rest of a flattened document.
+
+### Upgrade
+
+- Action required: none. `UBER_PERSON_CONFIRMS` is new and off by default. Clients that read `map_image` must ask for it with `include_map`.
+- Rollback: compatible with 0.8.4. It reads the same booking, session and connection files and ignores the added fields; it goes back to keeping settled requests and to listing finished reservations as `verification_required`.
+
 ## [0.8.4] - 2026-12-21
 
 ### Fixed

@@ -21,7 +21,7 @@ def test_hosts_and_operations_are_pinned():
     assert {"m.uber.com", "riders.uber.com"} == uber.HOSTS
     assert set(uber.READ_OPERATIONS) == {
         "Activities", "DateTimeReservationData", "GetReservation",
-        "CurrentUserRidersWeb", "GetArrears", "GetTrip", "CancellationInformation", "GetStatus",
+        "CurrentUserRidersWeb", "GetArrears", "GetReceipt", "GetTrip", "CancellationInformation", "GetStatus",
         "Products", "PudoLocationSearch", "PudoResolveLocationPudoFragment", "RiderCompletedTripsCount", "SavedPlaces",
     }  # fmt: skip
     assert uber.MONEY_OPERATIONS == {"TripRequest": "rides", "TripCancel": "rides"}

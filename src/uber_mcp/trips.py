@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import re
 from datetime import datetime
+from html.parser import HTMLParser
 from typing import Any
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .errors import UberError
-from .uber import Uber
+from .uber import PARTIAL, Uber
 
 TRIP_ID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\Z")
+MAX_RECEIPT = 1024 * 1024  # characters; real ones are some 30,000
 CURSOR = re.compile(r"[A-Za-z0-9_=+/:.-]{1,2000}\Z")
 
 
@@ -110,22 +112,91 @@ def trips(
     return out
 
 
-def trip(uber: Uber, trip_id: str, timezone: str | None = None) -> dict[str, Any]:
+class _Fields(HTMLParser):
+    """The texts Uber labels for machines (``data-testid``) in its receipt page, in order."""
+
+    VOID = frozenset({"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "wbr"})
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.found: list[tuple[str, list[str]]] = []
+        self._open: list[tuple[str, list[str] | None]] = []  # with the texts of the label it is in, if any
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag in self.VOID:
+            return
+        name = dict(attrs).get("data-testid")
+        texts = self._open[-1][1] if self._open else None
+        if name:
+            texts = []
+            self.found.append((name, texts))
+        self._open.append((tag, texts))
+        if len(self._open) > 200 or len(self.found) > 2000:
+            raise UberError("schema_changed", log_detail="receipt not like a receipt")
+
+    def handle_endtag(self, tag: str) -> None:
+        if any(t == tag for t, _ in self._open):  # an unclosed element inside ends with it
+            while self._open.pop()[0] != tag:
+                pass
+
+    def handle_data(self, data: str) -> None:
+        if self._open and (texts := self._open[-1][1]) is not None:
+            texts.append(data)
+
+
+def receipt(uber: Uber, trip_id: str) -> dict[str, Any]:
+    """What a trip cost, line by line, as Uber's receipt shows it; ``available`` false when Uber has none."""
+    data = uber.graphql("GetReceipt", {"tripUUID": trip_id}).get("getReceipt")
+    page = data.get("receiptData") if isinstance(data, dict) else None
+    if not page:
+        return {"available": False}
+    if not isinstance(page, str) or len(page) > MAX_RECEIPT:
+        raise UberError("schema_changed", log_detail="receipt not text, or too long")
+    fields = _Fields()
+    fields.feed(page)
+    total, items, payments = None, [], {}
+    labels: dict[str, str] = {}
+    for name, texts in fields.found:
+        text = " ".join(" ".join(texts).split())[:200]
+        if name == "total_fare_amount":
+            total = total or text
+        elif name.startswith("fare_line_item_label_"):
+            labels[name.removeprefix("fare_line_item_label_")] = text
+        elif name.startswith("fare_line_item_amount_") and text:
+            key = name.removeprefix("fare_line_item_amount_")
+            items.append({"label": labels.get(key) or key.replace("_", " "), "amount": text})
+        elif (m := re.fullmatch(r"payments_(\d{1,2})_(.+)", name)) and text and m[2] != "Info":
+            key = {"AmountCharged": "amount", "date_time": "when"}.get(m[2], "method")
+            payments.setdefault(m[1], {}).setdefault(key, text)
+    if not total:
+        raise UberError("schema_changed", log_detail="receipt without a total")
+    return {"available": True, "total": total, "items": items, "payments": list(payments.values())}
+
+
+def trip(
+    uber: Uber,
+    trip_id: str,
+    timezone: str | None = None,
+    include_map: bool = False,
+    include_receipt: bool = False,
+) -> dict[str, Any]:
     zone = _zone(timezone)
     if not TRIP_ID.match(trip_id or ""):
         raise UberError("invalid_argument", "id must be a trip id from uber_trips")
-    data = uber.graphql("GetTrip", {"tripUUID": trip_id}).get("getTrip")
+    answer = uber.graphql("GetTrip", {"tripUUID": trip_id})
+    data = answer.get("getTrip")
     t = (data or {}).get("trip") if isinstance(data, dict) else None
     if not isinstance(t, dict) or not t.get("uuid"):
-        raise UberError("invalid_argument", "no trip with this id on the account")
-    receipt = data.get("receipt") or {}
-    if not isinstance(receipt, dict):
+        detail = PARTIAL if answer.get(PARTIAL) else None  # with errors beside it, it may only be missing for now
+        raise UberError("invalid_argument", "no trip with this id on the account", log_detail=detail)
+    summary = data.get("receipt") or {}
+    if not isinstance(summary, dict):
         raise UberError("schema_changed", log_detail="trip receipt not an object")
     vehicle = {
         k: v
         for k, v in {
-            "description": receipt.get("vehicleType"),
-            "year": receipt.get("carYear"),
+            "description": summary.get("vehicleType"),
+            "year": summary.get("carYear"),
         }.items()
         if v
     }
@@ -143,12 +214,14 @@ def trip(uber: Uber, trip_id: str, timezone: str | None = None) -> dict[str, Any
             "meaning": "completed_trip" if t.get("status") == "COMPLETED" else "reported_times_not_proof_of_travel",
         }
     )
+    bill = receipt(uber, trip_id) if include_receipt else None
     waypoints = [w for w in t.get("waypoints") or [] if isinstance(w, str)]
     out = {
         "id": t.get("uuid"),
         "status": t.get("status"),
         "fare": t.get("fare"),
-        "product": t.get("vehicleDisplayName") or receipt.get("vehicleType"),
+        "receipt": bill,
+        "product": t.get("vehicleDisplayName") or summary.get("vehicleType"),
         "vehicle": vehicle or None,
         "times": times,
         "driver": t.get("driver") or None,
@@ -157,11 +230,11 @@ def trip(uber: Uber, trip_id: str, timezone: str | None = None) -> dict[str, Any
         "stops": waypoints[1:-1] or None,
         "started_at": t.get("beginTripTime") or None,
         "ended_at": t.get("dropoffTime") or None,
-        "distance": " ".join(str(x) for x in (receipt.get("distance"), receipt.get("distanceLabel")) if x) or None,
-        "duration": receipt.get("duration"),
+        "distance": " ".join(str(x) for x in (summary.get("distance"), summary.get("distanceLabel")) if x) or None,
+        "duration": summary.get("duration"),
         "surge": t.get("isSurgeTrip") or None,
         "scheduled": t.get("isScheduledRide") or t.get("isUberReserve") or None,
         "rating_given": data.get("rating") or None,
-        "map_image": data.get("mapURL") or None,
+        "map_image": (data.get("mapURL") or None) if include_map else None,  # kilobytes long
     }
     return {k: v for k, v in out.items() if v is not None}

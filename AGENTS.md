@@ -29,8 +29,10 @@ operation the way [docs/uber-web-api.md](docs/uber-web-api.md) describes. Fixtur
 - **Booking lives only in `booking.py`.** `TripRequest` and `TripCancel` go out only through
   `Uber.graphql(..., money=True)` from there, and only after a preview, a single-use confirm token bound to the
   preview's arguments, a fresh price no higher than the approved one, both caps, the freeze check and the
-  one-ride-at-a-time check, with every attempt in `audit.jsonl`. Weakening any of these, or adding a way to book
-  around them (scheduled rides, tips, other payment flows), is a design change: argue it in the pull request.
+  one-ride-at-a-time check, with every attempt in `audit.jsonl`. Only a transient read failure before anything is
+  decided or sent leaves the token usable; it is used up in the same write that records the attempt. Weakening any of
+  these, or adding a way to book around them (scheduled rides, tips, other payment flows), is a design change: argue it
+  in the pull request.
 - Reserve uses native `TripRequest(type=RESERVE, pickupTimeMsec=...)`, immutable stored approvals, exact payment
   binding, market-returned terms and the same caps. `TripCancel(current=False, uuid=reservationUUID)` cancels it;
   its fee lookup uses the separate `jobUUID`. Never interchange those IDs. Native operations are documented in

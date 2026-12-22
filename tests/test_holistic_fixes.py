@@ -394,7 +394,7 @@ def test_resolve_id_accepts_equator_and_rejects_bad_longitude(service, fake):
     bad = fx.place(fx.MALL, "Bad", 10.0, 20.0)
     bad["coordinate"] = {"latitude": 10.0, "longitude": None}
     fake.override["PudoResolveLocationPudoFragment"] = {"data": {"pudoResolveLocation": bad}}
-    assert code(service.places.resolve_id, fx.MALL) == "place_not_found"
+    assert code(service.places.resolve_id, fx.HOME) == "place_not_found"
 
 
 def test_take_pending_wrong_kind_does_not_destroy_valid_token(tmp_path):
@@ -643,15 +643,16 @@ def test_empty_or_malformed_cancellation_fee_is_rejected(booking_service, fake, 
     assert code(booking_service.cancel_ride, None) == "cancellation_terms_unavailable"
 
 
-def test_transient_preflight_failure_replay_does_not_submit_ride(tmp_path, fake):
+def test_approval_survives_a_transient_preflight_failure_and_a_restart_once(tmp_path, fake):
     svc = make_service(tmp_path, fake, UBER_MAX_FARE="XXD 100", UBER_MAX_FARE_24H="XXD 150")
     token = preview(svc)["confirm_token"]
     fake.override["Products"] = lambda _: (503, "down")
     assert code(svc.request_ride, *ARGS, token) == "upstream_error"
     fake.override.clear()
     restarted = make_service(tmp_path, fake, signed_in=False, UBER_MAX_FARE="XXD 100", UBER_MAX_FARE_24H="XXD 150")
-    assert code(restarted.request_ride, *ARGS, token) == "upstream_error"
-    assert "TripRequest" not in fake.ops()
+    done = restarted.request_ride(*ARGS, token)
+    assert done["requested"] is True and restarted.request_ride(*ARGS, token) == done
+    assert fake.ops().count("TripRequest") == 1
 
 
 def test_malformed_trip_or_upcoming_entry_fails_closed(booking_service, reserve, fake):
@@ -693,12 +694,12 @@ def test_cancellation_fee_type_drift_requires_fresh_approval(booking_service, re
     assert "TripCancel" not in fake.ops()
 
 
-def test_failed_reserve_confirmation_consumes_token(reserve, fake):
+def test_undecided_reserve_confirmation_is_spent_by_a_decision(reserve, fake):
     svc, args, _ = reserve
     token = svc.reserve_ride(**args)["confirm_token"]
     orig_products = fake.override["Products"]
-    fake.override["Products"] = lambda _: (503, "down")
-    assert code(lambda: svc.reserve_ride(confirm=token)) == "upstream_error"
+    fake.override["Products"] = {"data": {"unexpected": True}}
+    assert code(lambda: svc.reserve_ride(confirm=token)) == "schema_changed"
     fake.override["Products"] = orig_products
     assert code(lambda: svc.reserve_ride(confirm=token)) == "confirm_invalid"
     assert "TripRequest" not in fake.ops()

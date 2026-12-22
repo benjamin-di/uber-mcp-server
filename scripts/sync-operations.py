@@ -33,6 +33,7 @@ WANTED = [
     "CancellationInformation",
     "CurrentUserRidersWeb",
     "GetArrears",
+    "GetReceipt",
     "GetStatus",
     "GetTrip",
     "Products",
@@ -47,6 +48,7 @@ SCRIPT = re.compile(r"https://[a-z0-9.-]+/[a-z0-9_-]+/client-[a-z0-9-]+\.js")
 CHUNK_MAP = re.compile(r'(\d+):"([a-f0-9]{16})"')
 OPERATION = re.compile(r"(query|mutation)\s+([A-Z][A-Za-z0-9_]+)\s*[({]")
 FRAGMENT = re.compile(r"(fragment)\s+([A-Za-z0-9_]+)\s+on\s+")
+COMMENT = re.compile(r'("(?:\\.|[^"\\\n])*")|#[^\n]*')
 SPREAD = re.compile(r"\.\.\.([A-Za-z0-9_]+)")
 
 
@@ -125,6 +127,8 @@ def with_fragments(document: str, fragments: dict[str, str]) -> str:
 
 
 def minify(document: str) -> str:
+    """One line. Comments go first: on one line, a ``#`` would comment out everything after it."""
+    document = COMMENT.sub(lambda m: m.group(1) or "", document)
     return re.sub(r"\s+", " ", document).strip()
 
 

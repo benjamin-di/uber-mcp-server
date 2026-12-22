@@ -180,3 +180,17 @@ def trip() -> dict[str, Any]:
                                  "isSurgeTrip": False, "isScheduledRide": False},
                         "mapURL": "https://example.invalid/map.png", "rating": None,
                         "receipt": {"distance": "10.0", "distanceLabel": "km", "duration": "20 min"}}}  # fmt: skip
+
+
+def receipt() -> dict[str, Any]:
+    page = """<html><head><style>.a{}</style></head><body><img data-testid="logo" src="x">
+    <span data-testid="total_fare_title">Total</span><span data-testid="total_fare_amount">XX$50.00</span>
+    <div><span data-testid="fare_line_item_label_trip_fare">Trip fare</span><br>
+    <span data-testid="fare_line_item_amount_trip_fare">XX$42.00</span></div>
+    <div><span data-testid="fare_line_item_label_toll">Bridge &amp; tunnel</span>
+    <span data-testid="fare_line_item_amount_toll">XX$8.00</span></div>
+    <h3 data-testid="payments_0_Card.String">Visa <b>0000</b></h3>
+    <h4 data-testid="payments_0_AmountCharged">XX$50.00</h4>
+    <span data-testid="payments_0_date_time">1/1/26 9:21 AM
+    </span><span data-testid="payments_0_Info"></span><p>Not labelled</p></body></html>"""
+    return {"getReceipt": {"receiptData": page, "actionList": [], "receiptsForJob": []}}

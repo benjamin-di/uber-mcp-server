@@ -7,10 +7,12 @@ match, echoed back with alternatives so the agent can check it).
 
 from __future__ import annotations
 
+import copy
 import math
 import re
 import threading
 import time
+from collections.abc import Callable
 from typing import Any
 
 from .errors import UberError, invalid
@@ -20,6 +22,8 @@ COORDINATES = re.compile(r"\s*(-?\d{1,2}(?:\.\d+)?)\s*,\s*(-?\d{1,3}(?:\.\d+)?)\
 PLACE_ID = re.compile(r"(?:ChIJ|Ei|Eh|Gh|Ej|Ek|EX)[A-Za-z0-9_-]{10,250}\Z")
 NEAR_TTL = 3600  # the rider's approximate position (Uber's own guess) is re-read hourly
 SAVED_TTL = 600
+# A place just looked up is the same place in the preview and the booking that follow.
+LOOKUP_TTL, LOOKUPS = 600, 64
 
 
 def coordinate(lat: float, lng: float) -> dict[str, float]:
@@ -80,6 +84,15 @@ def trip_location(raw: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def matched(side: str, match: dict[str, Any]) -> dict[str, Any]:
+    """How ``side`` ("pickup" or "dropoff") was understood, for the person to check."""
+    out = {f"{side}_matched_by": match["matched_by"]}
+    for key in ("alternatives", "searched_around"):
+        if match.get(key):
+            out[f"{side}_{key}"] = match[key]
+    return out
+
+
 class Places:
     def __init__(self, uber: Uber, clock=time.time) -> None:
         self.uber = uber
@@ -87,12 +100,29 @@ class Places:
         self._lock = threading.Lock()
         self._near: tuple[int, float, dict[str, float], dict[str, Any]] | None = None
         self._saved: tuple[int, float, list[dict[str, Any]]] | None = None
+        self._lookups: dict[tuple, tuple[int, float, dict[str, Any]]] = {}
 
     def _generation(self) -> int:
         status = self.uber.session.status()
         if status.get("state") in ("dead", "session_invalid", "not_signed_in", "none"):
             return 0
         return int(status.get("generation") or 0)
+
+    def _remember(self, key: tuple, fn: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+        """``fn``'s answer, kept in memory for this sign-in only."""
+        gen = self._generation()
+        with self._lock:
+            kept = self._lookups.get(key)
+            if gen > 0 and kept and kept[0] == gen and self._clock() - kept[1] < LOOKUP_TTL:
+                return copy.deepcopy(kept[2])
+        answer = fn()
+        if gen > 0 and self._generation() == gen:
+            with self._lock:
+                self._lookups.pop(key, None)
+                while len(self._lookups) >= LOOKUPS:
+                    del self._lookups[next(iter(self._lookups))]
+                self._lookups[key] = (gen, self._clock(), copy.deepcopy(answer))
+        return answer
 
     # -- reads ------------------------------------------------------------------------------------------------
 
@@ -135,6 +165,9 @@ class Places:
         return [h for h in hits if isinstance(h, dict) and h.get("id")]
 
     def resolve_id(self, place_id: str, provider: str = "google_places", source: str = "SEARCH") -> dict[str, Any]:
+        return self._remember(("id", place_id, provider, source), lambda: self._resolve_id(place_id, provider, source))
+
+    def _resolve_id(self, place_id: str, provider: str, source: str) -> dict[str, Any]:
         raw = self.uber.graphql(
             "PudoResolveLocationPudoFragment",
             {"id": place_id, "provider": provider, "source": source, "includeTimezone": True,
@@ -155,6 +188,9 @@ class Places:
         return raw
 
     def resolve_point(self, at: dict[str, float]) -> dict[str, Any]:
+        return self._remember(("point", at["latitude"], at["longitude"]), lambda: self._resolve_point(at))
+
+    def _resolve_point(self, at: dict[str, float]) -> dict[str, Any]:
         raw = self.uber.graphql(
             "PudoResolveLocationPudoFragment", {**at, "includeTimezone": True, "includeAirportTerminals": True}
         ).get("pudoResolveLocation")
@@ -209,9 +245,22 @@ class Places:
             )
             label = (saved.get("savedPlacesMeta") or {}).get("label")
             return {"raw": {**raw, "savedPlacesMeta": {"label": label}}, "matched_by": "saved_place"}
+        city = None
+        if near is None:  # Uber's guess can be far from a person who is travelling: name the city searched
+            near, here = self.here()
+            city = here.get("name")
+        key = ("text", text.casefold(), kind, near["latitude"], near["longitude"], city is not None)
+        return self._remember(key, lambda: self._first_hit(text, kind, near, city))
+
+    def _first_hit(self, text: str, kind: str, near: dict[str, float], city: Any) -> dict[str, Any]:
         hits = self.search(text, near, kind)
         if not hits:
             raise UberError("place_not_found", log_detail="no search hits")
         top = hits[0]
         raw = self.resolve_id(top["id"], top.get("provider") or "google_places", top.get("source") or "SEARCH")
-        return {"raw": raw, "matched_by": "search", "alternatives": [view(h) for h in hits[1:4]]}
+        return {
+            "raw": raw,
+            "matched_by": "search",
+            "alternatives": [view(h) for h in hits[1:4]],
+            "searched_around": city.replace("_", " ") if isinstance(city, str) else None,
+        }

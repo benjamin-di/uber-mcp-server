@@ -36,7 +36,7 @@ names the area, such as `places_empty` or `prices_empty`): compare with this pag
 | Cookie | Domain | Lifetime observed | |
 |---|---|---|---|
 | `sid` | `.uber.com` | about 180 days | the sign-in itself |
-| `csid` | `.m.uber.com`, `.riders.uber.com` (one each) | about 30 days | per site |
+| `csid` | `.m.uber.com`, `.riders.uber.com` (one each) | about 30 days | per site; not renewed by reads (seen over 28 days) |
 | `jwt-session` | per site | about 1 day | renewed by Uber on reads (`Set-Cookie` on GraphQL answers) |
 
 Only cookies for `uber.com` and its subdomains are kept. The server writes renewed cookies back to the session file,
@@ -60,6 +60,7 @@ and its keep-alive reads both sites every 4 hours so `jwt-session` never lapses 
 | Operation | Host | Used for |
 |---|---|---|
 | `CurrentUserRidersWeb` | riders | Who is signed in (`uuid`, `firstName`, `rating`, `signupCountry`), payment profiles (`uuid`, `tokenType`, `displayable.displayName`), `lastSelectedPaymentProfileUuid`, rider profiles (`type: "Personal"`), Uber Cash and Uber One (`includeUserMemberships: true`). Uber's document also asks for the email address and phone number; the server drops them. Every call proves or refutes the session. |
+| `GetReceipt` | riders | A trip's receipt as an HTML page (`receiptData`, empty when there is none). The amounts carry machine labels in `data-testid`: `total_fare_amount`, `fare_line_item_label_<key>` with `fare_line_item_amount_<key>`, and `payments_<n>_AmountCharged`, `_date_time` and `_Card.String` (the method). |
 | `GetArrears` | riders | Money owed (`hasArrears`, `amountString`, `tripUUID`). |
 | `Activities` | riders | Trips: `past` (with `nextPageToken`, the server's `next_cursor`) and `upcoming`, for `orderTypes: [RIDES, TRAVEL]` and the personal profile. A card's `title` is where to, `subtitle` when, `description` the fare, `cardURL` Uber's page. |
 | `GetTrip` | riders | One trip by its UUID: status, fare, driver, `waypoints` (plain strings, pickup first, drop-off last), times, surge, `receipt` (distance, duration, `vehicleType`, `carYear`), `mapURL`. |
@@ -121,7 +122,8 @@ What kind of price it is:
 `scripts/sync-operations.py` loads `https://m.uber.com/go/home` and `https://riders.uber.com/trips` with a signed-in
 session (the cookies go to Uber's pages only, never to the CDN that serves the bundles), reads the `client-*.js`
 bundles and the chunks their runtime lists, finds each wanted `query` or `mutation` and the fragments it spreads, and
-writes them minified to `operations.json` with the date. It fails, naming them, when an operation is gone.
+writes them minified (without comments, which would swallow the rest of a one-line document) to `operations.json`
+with the date. It fails, naming them, when an operation is gone.
 
 ## Sign-in
 
@@ -150,7 +152,9 @@ safely retried, and quote metadata must not be treated as a deduplication key.
 `reservationUUID`, `jobUUID` (different identifiers), `reservationStatus`, `isUberReserve`, `pickupLocation`,
 `destinationLocation`, `targetPickupTimeMS`, `pickupTimeWithTimezone.{isoString,timezoneID}`, `upfrontFare`,
 `fareEstimate`, `vehicleView`, driver data and reservation messages. `ACTIVE` is a reservation state; it does not
-imply a driver is assigned. A cancelled reservation can remain readable with `reservationStatus: CANCELED`.
+imply a driver is assigned. A cancelled reservation can remain readable with `reservationStatus: CANCELED`. After a
+completed ride the status was seen to stay `ACTIVE` for at least a day and later to read `TERMINAL`, with no driver;
+`GetTrip(jobUUID)` had the outcome (`COMPLETED`).
 A missing UUID can produce an upstream error instead of a null result; neither proves cancellation.
 
 The website's cancellation preview calls `CancellationInformation` with `tripUUID: jobUUID`,

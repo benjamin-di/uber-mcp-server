@@ -69,7 +69,7 @@ def test_quote_expiry_is_ubers():
 
 
 def test_live_ride(service, fake):
-    assert service.ride_status() == {"state": "Looking"}
+    assert service.ride_status() == {"active": False, "state": "Looking"}
     fake.trip = fx.live_trip()
     trip = service.ride_status()["trip"]
     assert trip["pin"] == "0000" and trip["vehicle"] == {"description": "White Make Model", "plate": "XX0000"}

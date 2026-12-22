@@ -73,10 +73,10 @@ These commands run the latest release from PyPI ([`uber-mcp`](https://pypi.org/p
 | `uber_reservation(id)` | Read Uber's reservation status, exact pickup time and zone, driver assignment and eventual trip ID. |
 | `uber_cancel_reservation(id, confirm)` | Preview the fee for this reservation; after approval, cancel with the same ID and token. |
 | `uber_request_ride(pickup, dropoff, option, payment, confirm)` | Without `confirm`: a preview (the ride, a fresh price, the places, the payment method, the caps) and a `confirm_token`; nothing is booked. With `confirm` (after the person's yes, same arguments): books it, unless the price rose or a cap would be passed. |
-| `uber_ride_status()` | The current ride with separate pickup and destination arrival estimates, when checked, driver (name, rating), car/plate, PIN, fare and stops. Only `state` when there is none. |
+| `uber_ride_status(wait_seconds 0..45, last_phase)` | The current ride with separate pickup and destination arrival estimates, when checked, driver (name, rating), car/plate, PIN, fare and stops. `active` is false when there is none. With `wait_seconds` it answers as soon as the ride moves on ([Following a ride](#following-a-ride)). |
 | `uber_cancel_ride(confirm)` | Without `confirm`: the ride and Uber's cancellation notice (any fee) with a `confirm_token`; nothing is cancelled. With `confirm`: cancels that ride. |
 | `uber_trips(limit 1..20, cursor, include_details, timezone)` | Upcoming (first page) and past trips, newest first. Optional past-ride details include category, receipt vehicle, route and times. Pages back with `next_cursor`. |
-| `uber_trip(id, timezone)` | One trip: status, fare, category, receipt vehicle description/year when available, driver, pickup/drop-off/stops, times, distance, duration and route map. |
+| `uber_trip(id, timezone, include_receipt, include_map)` | One trip: status, fare, category, receipt vehicle description/year when available, driver, pickup/drop-off/stops, times, distance and duration. Optionally the itemised receipt (fare, fees, tolls, payments) and a (very long) route map link. |
 | `uber_account()` | The signed-in rider: first name, rating, sign-up country, completed trips, Uber One, payment methods (id, name, type, which one the app uses), Uber Cash, money owed, and the server's booking caps and 24-hour spend. |
 | `uber_status(check)` | Sign-in state (`signed_in`, `generation`, when proven, `cookie_expiry`), today's request budget, any pause, booking caps and spend, `last_error`, and `sign_in_links` (whether `uber_connect` works here). `check=true` adds the cached canary (for monitoring). |
 | `uber_connect()` | The authenticated My connections link, where the owner starts sign-in to their own Uber account ([Signing in with a link](#signing-in-with-a-link)). Its confirmation annotations stay unchanged; returning the link starts and replaces nothing. |
@@ -108,8 +108,16 @@ Call `uber_ride_status()` for a fresh snapshot. The two estimates are separate:
 `trip.checked_at` records when the server read the estimate. Arrival timestamps use ISO 8601 UTC with an explicit
 offset; assistants can present them in the rider's local time. These are changing estimates, refreshed on each
 call. Missing estimates are omitted, not replaced by zero; a genuine zero estimate does not prove arrival.
-Uber's hidden or next-stop estimates are not labelled as final-destination arrivals. No automatic polling or
-notifications are started. Existing `pickup_eta` and `arrive_at` aliases now appear only in their applicable phase.
+Uber's hidden or next-stop estimates are not labelled as final-destination arrivals. Nothing polls in the background
+and no notifications are sent. Existing `pickup_eta` and `arrive_at` aliases now appear only in their applicable phase.
+
+### Following a ride
+
+"Tell me when the driver is here": call `uber_ride_status(wait_seconds=45)`. It checks every 8 seconds and answers as
+soon as the ride moves on (a driver is found or replaced, arrives, the trip starts or ends), with `changed: true`, or
+after the wait with `changed: false`. To keep following, pass the answer's `phase` as `last_phase` in the next call:
+a change that happened between the two calls is then reported at once. A changing estimate alone is not a change of
+phase. Without a ride it answers immediately. Each check counts toward the daily request budget.
 
 ### Reviewing past rides
 
@@ -125,6 +133,10 @@ ISO 8601 with explicit offsets in the requested IANA time zone (UTC by default);
 `started_at` and `ended_at`. Missing or unrecognizable times are omitted from `times` rather than guessed.
 For cancelled or upcoming trips, the reported beginning can be the requested/scheduled time, so
 `times.meaning` says `reported_times_not_proof_of_travel`; it is `completed_trip` for completed trips.
+
+`uber_trip(id, include_receipt=true)` adds `receipt`: the `total`, the `items` as Uber labels them (fare, service fees,
+tolls, airport fees) and the `payments` with method, amount and time, all as Uber displays them. `available` is false
+when Uber has no receipt, as for a cancelled ride without a fee.
 
 ## Reserve a future ride
 
@@ -152,10 +164,11 @@ keeps a financial hold even after 24 hours and prevents further booking on that 
 never resubmits it automatically. `uber_status.booking` lists known reservations and unresolved attempt IDs.
 
 For reservations made here, the running server checks status every six hours, every 15 minutes within a day of
-pickup, and every five minutes within two hours. These checks share Uber's request budget and pause. Status records
+pickup, and every five minutes within two hours. Uber can list a reservation as active long after the ride, so from
+the pickup time on the outcome is read from its trip. These checks share Uber's request budget and pause. Status records
 show the last observation and attention flags (unavailable status, failed reservation, or no driver assigned within
 30 minutes of pickup); these are observations, not a dispatch guarantee. Polling is coordinated across processes.
-If no terminal outcome is verified within 24 hours after pickup, automatic polling stops and status requires
+If no final outcome is verified within 24 hours after pickup, polling stops after a last check and status requires
 manual verification. No notification channel, reminder, calendar entry or replacement booking is created automatically. An operator may
 use these fields with their own notification system. App-created reservations can be read, but are not automatically
 registered for background monitoring.
@@ -194,10 +207,17 @@ by `tests/test_safety.py` and `tests/test_booking.py`:
   through this server in any 24 hours), `uber_request_ride` answers `booking_disabled` before asking Uber anything.
   Both use the same currency, and the per-ride cap cannot be above the 24-hour one; one without the other refuses to
   start.
-- **Preview, then confirm.** The first call only previews and returns a `confirm_token`. The token works once, for
-  10 minutes, and only with exactly the arguments of its preview. The tool descriptions and the server's instructions
+- **Preview, then confirm.** The first call only previews and returns a `confirm_token`. The token books at most once,
+  within 10 minutes, and only with exactly the arguments of its preview. If a check before booking fails for the
+  moment (Uber or the network is down, or Uber pushed back), nothing was sent and the same token still works until it
+  expires, with every check made again; any other refusal ends it. The tool descriptions and the server's instructions
   tell the assistant to show the preview and wait for the person's explicit yes; the tools are marked destructive, so
   clients that ask before such calls do.
+- **Optionally, the person's own yes.** The server cannot tell whether an assistant really asked. With
+  `UBER_PERSON_CONFIRMS=1` it asks itself: every confirm (booking, reserving or cancelling) first shows the stored
+  preview in the app's own prompt (MCP elicitation), which a model cannot answer. Anything but a yes sends nothing and
+  ends the preview (`person_declined`). An app that cannot show such a prompt cannot book here (`person_unreachable`),
+  so check yours first. Off by default: many apps already ask before tools marked destructive.
 - **Never above the approved price.** At confirm the server asks Uber for a fresh price for the same option. If it is
   higher, or in another currency, nothing is booked and a fresh preview comes back (`price_rose`) for the person to
   approve. A lower price books. For a metered taxi the approved price is the range's high end; the meter decides.
@@ -220,7 +240,7 @@ by `tests/test_safety.py` and `tests/test_booking.py`:
 
 - **Only Uber.** Requests go only to `m.uber.com` and `riders.uber.com`, and only with the GraphQL operations listed
   in `src/uber_mcp/uber.py`; a redirect is never followed.
-- **Gentle.** One request at a time, about one a second, a daily request budget, and a pause of 5 minutes (30 when it
+- **Gentle.** One request at a time, up to 8 in quick succession and then about one a second, a daily request budget, and a pause of 5 minutes (30 when it
   repeats within two hours) whenever Uber pushes back.
 - **Your account only.** The server acts for the signed-in rider (with [several accounts](#accounts), for the
   account the request is for, never another). Every read of the account checks that it is still the rider who signed
@@ -238,7 +258,7 @@ Everything stays on the computer that runs the server, in its state folder (`~/.
 | `session.json` (or `session.bin`) | Your Uber sign-in (cookies), the browser identity it was made with, your account id and first name. **Treat it like a password.** With `UBER_SESSION_KEY` it is `session.bin`, sealed with AES-GCM. |
 | `browser/` | The sign-in window's browser profile (`uber-mcp login` only), so Uber recognises the browser next time. |
 | `state.json` | Today's request budget, any pause, unresolved errors, keep-alive and canary results. |
-| `booking.json` | Pending previews (including resolved Reserve locations, payment and terms, for 10 minutes), booking authorizations, durable reservation attempts and financial holds, monitoring observations and the freeze. |
+| `booking.json` | Pending previews (with places, payment and terms, for 10 minutes), ride requests and cancellations (with their places) for 48 hours after they are settled, unresolved ones until the operator resolves them, booking authorizations, reservation attempts and financial holds (without places), monitoring observations and the freeze. |
 | `audit.jsonl` | Every booking and cancellation attempt ([above](#booking-safety)). |
 | `accounts/<id>/` | Each further account ([Accounts](#accounts)): its own `session.bin`, `state.json` (its errors, keep-alive and canary), `booking.json`, `audit.jsonl`, and `account.json` with its caps. |
 
@@ -260,7 +280,8 @@ the session and closes. A running server picks up the new session with its next 
   `uvx --from "uber-mcp[login]" uber-mcp login --browser chromium`.
 - Uber decides how long a session lasts. The server reads both of Uber's sites every 4 hours
   (`UBER_KEEPALIVE_SECONDS`), which lets Uber renew its short-lived cookies; `uber_status` shows when each sign-in
-  cookie expires. When the session ends, tools return `session_expired`: sign in again.
+  cookie expires. `sign_in_expiry` names the day the first lasting one does; from five days before, it and price
+  checks carry a reminder to sign in again. When the session ends, tools return `session_expired`: sign in again.
 - `uber-mcp status` shows whether the saved session is signed in, without asking Uber anything.
 - Every sign-in raises the session's `generation`; a newer sign-in always wins over cookies another process is still
   writing back.
@@ -425,6 +446,7 @@ The server (`uber-mcp`):
 | `UBER_SESSION_KEY` | unset | 32 random bytes, base64: the session is stored sealed (AES-GCM) as `session.bin`; recommended on servers |
 | `UBER_MAX_FARE` | unset | the most one ride may cost, a currency code and an amount (`USD 80`, `EUR 45.50`); booking is off without it |
 | `UBER_MAX_FARE_24H` | unset | the most all rides booked through this server in any 24 hours may cost, same currency; booking is off without it |
+| `UBER_PERSON_CONFIRMS` | `0` | `1`: every confirm must be approved by the person in the app's own prompt ([Booking safety](#booking-safety)) |
 | `UBER_DAILY_BUDGET` | 1500 | Uber requests per day (resets 00:00 UTC) |
 | `UBER_KEEPALIVE_SECONDS` | 14400 | how often an idle session is refreshed by reading both of Uber's sites (60 to 86400) |
 | `UBER_LOGIN_URL` | unset | the login service on a private network, a name and port such as `http://uber-mcp-login:8080` (for `uber-mcp admin login`) |
@@ -467,7 +489,9 @@ The login service (`ghcr.io/benjamin-di/uber-mcp-login-browser`, `python -m uber
 | `booking_disabled` | Booking is off: set both `UBER_MAX_FARE` and `UBER_MAX_FARE_24H`, or `uber-mcp admin unfreeze`. |
 | `over_cap` | The price is above the per-ride cap or the 24-hour total, or in another currency than the caps (`reason`). Nothing was booked. |
 | `price_rose` | The price went up since the preview; nothing was booked. The answer holds a fresh preview for the person to approve. |
-| `confirm_invalid` | The token is unknown, used, expired (10 minutes), for other arguments, or was dropped by a freeze: preview again. |
+| `confirm_invalid` | The token is unknown, used, expired (10 minutes), for other arguments, or was dropped by a freeze: preview again. A repeated confirm that booked nothing keeps its first code, with a `next_step` that says to preview again. |
+| `person_declined` | The person did not say yes in the app's prompt; nothing was sent, and the preview is used up. |
+| `person_unreachable` | `UBER_PERSON_CONFIRMS` is on and this app cannot show the prompt: use one that supports MCP elicitation, or the Uber app. |
 | `trip_active` | A ride is already active; it must end or be cancelled first. |
 | `no_active_trip` | There is no ride to cancel. |
 | `uber_refused` | Uber did not accept the request (`uber_error` has Uber's key when it is a plain identifier); nothing was booked. Try in the Uber app. |

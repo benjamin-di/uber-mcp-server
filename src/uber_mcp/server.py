@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import hashlib
 import json
 import logging
 import threading
@@ -21,11 +22,13 @@ from collections.abc import Callable
 from typing import Annotated, Any, TypeVar
 
 import anyio.to_thread
-from fastmcp import FastMCP
+import mcp_types
+from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.exceptions import ValidationError as ArgumentError
 from fastmcp.server.dependencies import get_access_token, get_http_request
 from fastmcp.server.middleware import Middleware
+from mcp_types.version import MODERN_PROTOCOL_VERSIONS
 from pydantic import Field
 from pydantic import ValidationError as PydanticValidationError
 from signin_window.client import LoginClient
@@ -40,13 +43,13 @@ from .booking import Booking, Ledger
 from .config import Settings
 from .connect import ConnectFlow
 from .connections import Connections, ConnectionsConfig
-from .errors import AGENT_INPUT_CODES, DECISION_CODES, UberError
+from .errors import AGENT_INPUT_CODES, DECISION_CODES, TRANSIENT, UberError
 from .identity import build_identity
 from .logs import ToolCallLog, stamp_handlers, uvicorn_log_config
-from .places import Places, view
+from .places import Places, matched, view
 from .session import Session
 from .state import StateStore, iso
-from .uber import Transport, Uber
+from .uber import PARTIAL, Transport, Uber
 
 log = logging.getLogger("uber")
 T = TypeVar("T")
@@ -58,6 +61,14 @@ CANARY_TTL, CANARY_RETRY = 55 * 60, 5 * 60
 DEEP_TTL, DEEP_RETRY = 24 * 3600, 30 * 60
 KEEPALIVE_POLL, KEEPALIVE_RETRY = 60, 15 * 60
 LIST_CACHE_TTL = 600
+APPROVE = {
+    "type": "object",
+    "properties": {"approve": {"type": "boolean", "title": "Yes, do this"}},
+    "required": ["approve"],
+}
+# Seconds. The wait stays below common client and proxy timeouts, and polling is gentle on the daily budget.
+MAX_WAIT, POLL, SHORTEST_LOOK = 45, 8, 3
+_sleep, _monotonic = time.sleep, time.monotonic
 LINK = {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}
 HTTP_OPTIONS: dict[str, Any] = {
     "stateless_http": True,
@@ -107,6 +118,31 @@ class TypedArgumentErrors(Middleware):
             raise ToolError(
                 _json({"error": UberError("invalid_argument", detail).payload()}), log_level=logging.INFO
             ) from None
+
+
+def sign_in_expiry(session: dict[str, Any]) -> dict[str, Any] | None:
+    """When the first lasting sign-in cookie runs out, from ``Session.status()``."""
+    if not session.get("sign_in_ends"):
+        return None
+    out = {"at": iso(session["sign_in_ends"]), "soon": session["sign_in_ends_soon"]}
+    if out["soon"]:
+        out["next_step"] = (
+            "Uber may end this sign-in then. Tell the person; they can renew it any time before with uber_connect "
+            "(or `uber-mcp login`)."
+        )
+    return out
+
+
+def question_name(account_id: str, confirm: str) -> str:
+    """Names one question to the person: its answer can then never be taken for another ride's or account's."""
+    return "approve-" + hashlib.sha256(f"{account_id}\n{confirm}".encode()).hexdigest()[:24]
+
+
+def refuse(code: str) -> Callable[[UberService], Any]:
+    def fail(_: UberService) -> Any:
+        raise UberError(code)
+
+    return fail
 
 
 class UberService:
@@ -161,12 +197,11 @@ class UberService:
                 **{k: v for k, v in quote.items() if k != "options"},
                 "options": [rides.public(o) for o in quote["options"]],
                 "payment": pay["method"]["name"],
-                "booking": self.booking.caps(),
+                "booking": self.booking.caps(brief=True),
+                **matched("pickup", pick_up),
+                **matched("dropoff", drop_off),
+                **self._sign_in_notice(),
             }
-            for side, match in (("pickup", pick_up), ("dropoff", drop_off)):
-                out_reserve[f"{side}_matched_by"] = match["matched_by"]
-                if match.get("alternatives"):
-                    out_reserve[f"{side}_alternatives"] = match["alternatives"]
             return out_reserve
         quoted_at = time.time()
         found = rides.options(
@@ -181,19 +216,43 @@ class UberService:
             "quoted_at": iso(quoted_at),
             "quote_expires_at": iso(expires),
             "payment": pay["method"]["name"],
-            "booking": self.booking.caps(),
+            "booking": self.booking.caps(brief=True),
+            **matched("pickup", pick_up),
+            **matched("dropoff", drop_off),
+            **self._sign_in_notice(),
         }
-        for side, match in (("pickup", pick_up), ("dropoff", drop_off)):
-            out[f"{side}_matched_by"] = match["matched_by"]
-            if match.get("alternatives"):
-                out[f"{side}_alternatives"] = match["alternatives"]
         return out
 
-    def ride_status(self) -> dict[str, Any]:
-        status = self.uber.graphql("GetStatus", {"latitude": 0, "longitude": 0}).get("status")
+    def _sign_in_notice(self) -> dict[str, Any]:
+        """Beside prices, while there is still time to act on it."""
+        expiry = sign_in_expiry(self.session.status())
+        return {"sign_in_expiry": expiry} if expiry and expiry["soon"] else {}
+
+    def ride_status(self, wait_seconds: int = 0, last_phase: str | None = None) -> dict[str, Any]:
+        """The ride now, or as soon as it is no longer in ``last_phase`` (default: its phase at the first read)."""
+        until = _monotonic() + min(wait_seconds, MAX_WAIT)
+        out = self._ride_status(min(wait_seconds, MAX_WAIT) or None)
+        if not wait_seconds and last_phase is None:
+            return out
+        before = last_phase or out.get("phase")
+        while out.get("active") is not False and out.get("phase") == before and (left := until - _monotonic()) > 0:
+            _sleep(min(POLL, left))
+            if (left := until - _monotonic()) < SHORTEST_LOOK:
+                break
+            try:
+                out = self._ride_status(left)
+            except UberError as exc:
+                if exc.code not in TRANSIENT:
+                    raise
+                break  # what was read before is still the best answer
+        return {**out, "changed": out.get("phase") != before}
+
+    def _ride_status(self, limit: float | None = None) -> dict[str, Any]:
+        data = self.uber.graphql("GetStatus", {"latitude": 0, "longitude": 0}, limit=limit)
+        status = data.get("status")
         if not isinstance(status, dict):
             raise UberError("schema_changed", log_detail="status not an object")
-        return rides.status_view(status)
+        return rides.status_view(status, partial=bool(data.get(PARTIAL)))
 
     def trip_list(
         self, limit: int, cursor: str | None, include_details: bool = False, timezone: str | None = None
@@ -201,7 +260,7 @@ class UberService:
         return trips.trips(self.uber, limit, cursor, include_details, timezone)
 
     def reservation_details(self, value: str) -> dict[str, Any]:
-        return reservations.Reservations(self.uber).details(value)
+        return self.booking.reservation(value)
 
     def reserve_ride(
         self, pickup=None, dropoff=None, option=None, pickup_at=None, timezone=None, payment=None, confirm=None
@@ -211,8 +270,10 @@ class UberService:
     def cancel_reservation(self, value: str, confirm: str | None) -> dict[str, Any]:
         return self.booking.cancel_reservation(value, confirm)
 
-    def trip_details(self, trip_id: str, timezone: str | None = None) -> dict[str, Any]:
-        return trips.trip(self.uber, trip_id, timezone)
+    def trip_details(
+        self, trip_id: str, timezone: str | None = None, include_map: bool = False, include_receipt: bool = False
+    ) -> dict[str, Any]:
+        return trips.trip(self.uber, trip_id, timezone, include_map, include_receipt)
 
     def account_summary(self) -> dict[str, Any]:
         return {"account_id": self.account_id, **self.account.summary(), "booking": self.booking.caps()}
@@ -262,6 +323,8 @@ class UberService:
     def status(self, check: bool) -> dict[str, Any]:
         canary = self.canary() if check else None  # first: it may prove the session the status then reports
         session = self.session.status()
+        expiry = sign_in_expiry(session)
+        session = {k: v for k, v in session.items() if not k.startswith("sign_in_ends")}
         for key in ("saved_at", "verified_at", "dead_at"):
             if key in session:
                 session[key] = iso(session[key])
@@ -276,6 +339,7 @@ class UberService:
             "account_id": self.account_id,
             **session,
             **snapshot,
+            **({"sign_in_expiry": expiry} if expiry else {}),
             "booking": self.booking.caps(),
             "sign_in_links": self.settings.connect_enabled,
         }
@@ -370,6 +434,14 @@ class Accounts:
             if not allow_disconnected:
                 service.session.connection.require_active()
             return service
+
+    def prune(self) -> None:
+        """Remove places that are no longer needed from every account's ledger, disconnected ones included."""
+        for account_id in accounts.configured(self.settings):
+            try:
+                self.get(account_id, allow_disconnected=True).ledger.prune()
+            except (UberError, OSError) as exc:
+                log.warning("ledger not pruned: %s", exc.code if isinstance(exc, UberError) else type(exc).__name__)
 
     def all(self) -> list[UberService]:
         """Every configured account's service (for the keep-alive); forgets removed accounts."""
@@ -487,6 +559,50 @@ def create_server(
             service.record_outcome(tool, None)
         return result
 
+    async def confirmed(
+        tool: str, ctx: Context, kind: str, confirm: str | None, binding: dict[str, Any] | None, *work: Any
+    ) -> Any:
+        """``call(tool, *work)``; with UBER_PERSON_CONFIRMS, a confirm first goes to the person through the client.
+
+        The question is the client's own prompt (MCP elicitation), so a model cannot answer it. It is asked only for a
+        confirm that could act, and the answer counts only for the token it was asked about."""
+        if confirm is None or not settings.person_confirms:
+            return await call(tool, *work)
+        name, question = await call(
+            tool,
+            lambda s: (question_name(s.account_id, confirm), s.booking.approval_text(kind, confirm, binding)),
+        )
+        if question is None:  # a replay or an unusable token: the tool says which
+            return await call(tool, *work)
+        answer = None
+        request = ctx.request_context
+        modern = request is not None and request.protocol_version in MODERN_PROTOCOL_VERSIONS
+        if modern and ctx.input_responses is not None and ctx.request_state == confirm:
+            answer = ctx.input_responses.get(name)
+        else:
+            can = ctx.session.client_capabilities
+            if can is None or can.elicitation is None:
+                return await call(tool, refuse("person_unreachable"))
+            if modern:
+                ask = mcp_types.ElicitRequestFormParams(message=question, requested_schema=APPROVE)
+                return mcp_types.InputRequiredResult(
+                    input_requests={name: mcp_types.ElicitRequest(params=ask)}, request_state=confirm
+                )
+            try:  # earlier protocols: the server asks over the open connection (stdio), where there is one
+                answer = await ctx.session.elicit(
+                    message=question, requested_schema=APPROVE, related_request_id=ctx.request_id
+                )
+            except Exception as exc:
+                log.warning("could not ask the person: %s", type(exc).__name__)
+                return await call(tool, refuse("person_unreachable"))
+        yes = isinstance(answer, mcp_types.ElicitResult) and answer.action == "accept"
+        yes = yes and (answer.content or {}).get("approve") is True
+        # After a no, a token that is already gone was used by another confirm meanwhile: the tool then reports that
+        # outcome, and can send nothing more.
+        if not yes and await call(tool, lambda service: service.booking.decline(kind, confirm)):
+            return await call(tool, refuse("person_declined"))
+        return await call(tool, *work)
+
     @mcp.tool(title="Places", annotations=READ, meta=CORE)
     async def uber_places(
         query: Annotated[
@@ -529,6 +645,7 @@ def create_server(
 
     @mcp.tool(title="Request a ride", annotations=MONEY)
     async def uber_request_ride(
+        ctx: Context,
         pickup: Annotated[str, Field(min_length=1, max_length=200, description="As for uber_ride_options")],
         dropoff: Annotated[str, Field(min_length=1, max_length=200, description="As for uber_ride_options")],
         option: Annotated[
@@ -547,10 +664,13 @@ def create_server(
         the payment method and a confirm_token; nothing is booked. With confirm (after the person's explicit yes to
         that preview, same arguments): books it, unless the price rose (a fresh preview comes back instead) or a
         cap would be passed. Sends a car and charges the payment method."""
-        return await call("uber_request_ride", UberService.request_ride, pickup, dropoff, option, payment, confirm)
+        binding = {"inputs": Booking.ride_inputs(pickup, dropoff, option, payment)}
+        work = (UberService.request_ride, pickup, dropoff, option, payment, confirm)
+        return await confirmed("uber_request_ride", ctx, "rq", confirm, binding, *work)
 
     @mcp.tool(title="Reserve a future ride", annotations=MONEY)
     async def uber_reserve_ride(
+        ctx: Context,
         pickup: Annotated[
             str | None,
             Field(min_length=1, max_length=200, description="Preview only: pickup place (omit when confirming)"),
@@ -589,17 +709,8 @@ def create_server(
         If the price rose, nothing is submitted; review the returned fresh preview and obtain approval again.
         Never retry an unknown outcome. Uber holding a reservation does not guarantee a driver. No flight tracking,
         recurring rides, specialty products or automatic replacement bookings."""
-        return await call(
-            "uber_reserve_ride",
-            UberService.reserve_ride,
-            pickup,
-            dropoff,
-            option,
-            pickup_at,
-            timezone,
-            payment,
-            confirm,
-        )
+        work = (UberService.reserve_ride, pickup, dropoff, option, pickup_at, timezone, payment, confirm)
+        return await confirmed("uber_reserve_ride", ctx, "rs", confirm, None, *work)
 
     @mcp.tool(title="Reservation details", annotations=READ)
     async def uber_reservation(
@@ -613,6 +724,7 @@ def create_server(
 
     @mcp.tool(title="Cancel a reservation", annotations=MONEY)
     async def uber_cancel_reservation(
+        ctx: Context,
         id: Annotated[str, Field(min_length=36, max_length=36, description="Reservation UUID to cancel")],
         confirm: Annotated[
             str | None,
@@ -622,20 +734,31 @@ def create_server(
         """Cancel a specific future reservation. Without confirm: preview the reservation and current cancellation
         fee. After approval: same id and confirm token. Changed terms require a new preview; cancellation remains
         available while booking is frozen. Never retry an unknown outcome without checking Uber."""
-        return await call("uber_cancel_reservation", UberService.cancel_reservation, id, confirm)
+        work = (UberService.cancel_reservation, id, confirm)
+        return await confirmed("uber_cancel_reservation", ctx, "rc", confirm, {"reservation": id}, *work)
 
     @mcp.tool(title="Live ride", annotations=READ, meta=CORE)
-    async def uber_ride_status() -> dict[str, Any]:
+    async def uber_ride_status(
+        wait_seconds: Annotated[
+            int, Field(ge=0, le=MAX_WAIT, description="Wait up to this long for the ride to move on (0: answer now)")
+        ] = 0,
+        last_phase: Annotated[
+            str | None, Field(max_length=120, description="phase from the previous call, so no change is missed")
+        ] = None,
+    ) -> dict[str, Any]:
         """Read a fresh snapshot of the current ride. trip.pickup_arrival gives the car's state, eta_minutes
         and estimated_at when approaching pickup; arrived means the car is already there. Once OnTrip,
         trip.destination_arrival gives eta_seconds and estimated_at for destination arrival. checked_at is when
         the server read the estimate; times use ISO 8601 UTC and estimates can change. Missing estimates are
-        unavailable, never zero. Also driver, car/plate, PIN, fare and stops. state alone when no ride exists.
-        Use this same read-only tool for 'when will my car arrive?' and 'when will we reach the destination?'."""
-        return await call("uber_ride_status", UberService.ride_status)
+        unavailable, never zero. Also driver, car/plate, PIN, fare and stops. active false: there is no ride.
+        Use this same read-only tool for 'when will my car arrive?' and 'when will we reach the destination?'.
+        To follow a ride, repeat with wait_seconds and last_phase: it returns early, with changed true, once a driver
+        is found, arrives, starts the trip or it ends."""
+        return await call("uber_ride_status", UberService.ride_status, wait_seconds, last_phase)
 
     @mcp.tool(title="Cancel the ride", annotations=MONEY)
     async def uber_cancel_ride(
+        ctx: Context,
         confirm: Annotated[
             str | None,
             Field(max_length=40, description="The preview's confirm_token, only after the person said yes"),
@@ -643,7 +766,7 @@ def create_server(
     ) -> dict[str, Any]:
         """Cancel the current ride, in two calls. Without confirm: the ride and Uber's cancellation notice (any
         fee) with a confirm_token; nothing is cancelled. With confirm (after the person's yes): cancels it."""
-        return await call("uber_cancel_ride", UberService.cancel_ride, confirm)
+        return await confirmed("uber_cancel_ride", ctx, "cx", confirm, None, UberService.cancel_ride, confirm)
 
     @mcp.tool(title="Trip history", annotations=READ)
     async def uber_trips(
@@ -664,13 +787,15 @@ def create_server(
     async def uber_trip(
         id: Annotated[str, Field(min_length=36, max_length=36, description="A trip id from uber_trips")],
         timezone: Annotated[str | None, Field(max_length=100, description="IANA zone for times; default UTC")] = None,
+        include_receipt: Annotated[bool, Field(description="Add the itemised receipt and payments")] = False,
+        include_map: Annotated[bool, Field(description="Add map_image, a very long link to the route map")] = False,
     ) -> dict[str, Any]:
         """One trip: status, fare, ride category (product), receipt vehicle description/year when supplied,
         driver, pickup/drop-off/stops, distance and duration. times has ISO 8601 begin_at/dropoff_at in the requested
         zone (default UTC); started_at/ended_at retain Uber's original text. Cancelled/upcoming begin times may be
         requested/scheduled, never proof of pickup. A receipt vehicle description can just repeat the category;
         never infer a make, model or plate that Uber did not supply."""
-        return await call("uber_trip", UberService.trip_details, id, timezone)
+        return await call("uber_trip", UberService.trip_details, id, timezone, include_map, include_receipt)
 
     @mcp.tool(title="Account", annotations=READ)
     async def uber_account() -> dict[str, Any]:
@@ -699,6 +824,7 @@ def create_server(
 
 def _keepalive_round(registry: Accounts, failed: dict[str, float]) -> None:
     """Refresh every account whose keep-alive is due, one after the other (the transport paces them)."""
+    registry.prune()
     for service in registry.all():
         try:
             if service.keepalive_due(failed.get(service.account_id)):
