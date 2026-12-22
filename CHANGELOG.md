@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.11.1] - 2026-12-22
+
+### Security
+
+- Update FastMCP to 4.2.11, dnspython to 2.9.2 and opentelemetry-api to 1.46.2, which fix published vulnerabilities (excessive memory and CPU use, quadratic-time header parsing, component authorization).
+
+### Upgrade
+
+- Action required: none.
+- Rollback: compatible with 0.11.0. Restore the preceding application and its locked dependencies together.
+
 ## [0.11.0] - 2026-12-22
 
 ### Added

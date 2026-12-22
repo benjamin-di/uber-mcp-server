@@ -1,6 +1,6 @@
 [project]
 name = "uber-mcp"
-version = "0.11.0"
+version = "0.11.1"
 description = "Unofficial MCP server for Uber rides: places, live fares, ride requests behind a confirm step, trip status and history"
 readme = "README.md"
 license = "MIT"
@@ -20,7 +20,7 @@ classifiers = [
 ]
 dependencies = [
     # FastMCP 4 (MCP SDK 2): stdio, and stateless JSON over streamable HTTP.
-    "fastmcp==4.0.10",
+    "fastmcp==4.2.11",
     # AES-GCM for the saved session at rest (already in the lock through FastMCP's auth stack).
     "cryptography>=50.0.0",
     # The per-user state folder for local use (already in the lock through FastMCP).
