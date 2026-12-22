@@ -27,7 +27,7 @@ from collections.abc import Callable
 from importlib import resources
 from typing import Any, NoReturn
 
-from .errors import UberError
+from .errors import UBER_REFUSALS, UberError
 from .session import SIGN_ON, SITES, Session, from_jar, site_cookie, sites_to_renew, to_jar
 from .state import StateStore
 
@@ -437,6 +437,8 @@ class Uber:
         if codes & SIGNED_OUT_CODES:
             self._refused(generation, sent, f"graphql {sorted(codes)} {operation}")
         data = payload.get("data")
+        if monetary and operation == "TripRequest" and status == 200 and (refusal := _refusal(payload)):
+            raise UberError("uber_refused", refusal)
         if monetary and (status != 200 or errors or payload.get("errors") not in (None, [])):
             raise UberError("outcome_unknown")
         if codes & SCHEMA_CODES or (errors and _validation_error(errors)):
@@ -456,6 +458,23 @@ class Uber:
                 self.session.invalidate(generation, rider=expected_rider, dir_ino=dir_ino)
                 raise UberError("session_invalid", log_detail="another rider than the one signed in")
         return {**data, PARTIAL: True} if errors or status != 200 else data
+
+
+def _refusal(payload: dict[str, Any]) -> str | None:
+    """Uber's own reason for not taking a ride request: ``extensions.result.type`` of a GraphQL error, where its web app
+    reads it. Only when nothing else was answered: no data, and no error without such a reason."""
+    data, errors = payload.get("data"), payload.get("errors")
+    if data not in (None, {}, {"tripRequest": None}) or not isinstance(errors, list) or not errors:
+        return None
+    kinds = []
+    for error in errors:
+        extensions = error.get("extensions") if isinstance(error, dict) else None
+        result = extensions.get("result") if isinstance(extensions, dict) else None
+        kind = result.get("type") if isinstance(result, dict) else None
+        if not isinstance(kind, str) or kind not in UBER_REFUSALS:
+            return None
+        kinds.append(kind)
+    return kinds[0]
 
 
 def _site(cookie: dict[str, Any]) -> str:

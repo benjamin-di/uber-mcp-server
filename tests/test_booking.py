@@ -9,6 +9,7 @@ import pytest
 from conftest import make_service
 from fixtures import uber as fx
 
+from uber_mcp.booking import UNSETTLED
 from uber_mcp.errors import UberError
 
 ARGS = ("Example Mall", "Example Airport", "UberX", None)
@@ -16,6 +17,12 @@ ARGS = ("Example Mall", "Example Airport", "UberX", None)
 
 def preview(svc):
     return svc.request_ride(*ARGS, None)
+
+
+def wait(svc, seconds=UNSETTLED):
+    """Time passes for the ledger, by default until an idle status is proof again."""
+    now = svc.ledger._clock()
+    svc.ledger._clock = lambda: now + seconds
 
 
 def code(fn, *args) -> str:
@@ -91,6 +98,7 @@ def test_unknown_token(booking_service, fake):
 
 
 def test_a_higher_price_at_confirm_books_nothing_and_previews_again(booking_service, fake):
+    fake.quote_ttl = None  # Uber does not hold the approved price
     token = preview(booking_service)["confirm_token"]
     fake.prices = {"UberX": 5600}
     with pytest.raises(UberError) as exc:
@@ -117,10 +125,11 @@ def test_per_ride_cap(booking_service, fake):
 
 
 def test_24_hour_cap_counts_earlier_rides(booking_service, fake):
+    fake.quote_ttl = 3600
     booking_service.request_ride(*ARGS, preview(booking_service)["confirm_token"])  # 50 of 150
-    fake.trip = None
+    wait(booking_service)
     booking_service.request_ride(*ARGS, preview(booking_service)["confirm_token"])  # 100 of 150
-    fake.trip = None
+    wait(booking_service)
     fake.prices = {"UberX": 6000}
     with pytest.raises(UberError) as exc:
         preview(booking_service)
@@ -159,10 +168,12 @@ def test_freeze_stops_booking_and_drops_previews(booking_service, fake):
 
 
 def test_every_confirm_that_books_nothing_is_audited(booking_service, fake):
+    fake.quote_ttl = 3600
     fake.prices = {"UberX": 6000}  # caps: 100 a ride, 150 in 24 hours
     tokens = [preview(booking_service)["confirm_token"] for _ in range(4)]
-    booking_service.request_ride(*ARGS, tokens[0])
-    booking_service.request_ride(*ARGS, tokens[1])
+    for token in tokens[:2]:
+        booking_service.request_ride(*ARGS, token)
+        wait(booking_service)
     assert code(booking_service.request_ride, *ARGS, tokens[2]) == "over_cap"  # 120 spent meanwhile
     booking_service.ledger.freeze("test")
     assert code(booking_service.request_ride, *ARGS, tokens[3]) == "booking_disabled"
@@ -186,6 +197,7 @@ def test_a_lost_answer_is_outcome_unknown_never_a_retry(booking_service, fake):
     assert booking_service.ledger.spent_24h("XXD") == 5000
     fake.prices["UberX"] = 6000
     booking_service.ledger.booked(5000, "XXD", fx.TRIP)
+    wait(booking_service)
     assert code(booking_service.request_ride, *ARGS, None) == "over_cap"
     before = len(fake.sent)
     assert code(booking_service.request_ride, *ARGS, token) == "outcome_unknown"

@@ -84,9 +84,18 @@ NEXT_STEP: dict[str, str] = {
     "no_active_trip": ("There is no active ride on this account. uber_ride_status shows the current state."),
     "uber_refused": ("Uber did not accept the request; nothing was booked. The person can try in the Uber app."),
     "outcome_unknown": (
-        "Uber may have accepted the action. Never repeat it blindly. For immediate rides "
-        "check uber_ride_status. For reservations check uber_trips and uber_reservation, then "
-        "ask the operator to resolve any durable attempt before booking again."
+        "Uber may have accepted the action. Never repeat it blindly. For a ride now check uber_ride_status over the "
+        "next minutes; only if it still shows no ride can a new preview be made. For reservations check uber_trips "
+        "and uber_reservation, then ask the operator to resolve any durable attempt before booking again."
+    ),
+    "request_unsettled": (
+        "A ride was requested moments ago and Uber's status may not show it yet, so a car may be coming. Nothing was "
+        "sent now. Follow uber_ride_status; if it still shows no ride after retry_after_s, ask the person and call "
+        "this again."
+    ),
+    "terminal_needed": (
+        "This airport has several terminals, and Uber's point for it can be far from all of them. Nothing was booked. "
+        "Ask the person which terminal (uber_places lists each one's airlines), then pass that terminal's 'lat,lng'."
     ),
     "internal_error": ("uber-mcp failed unexpectedly. Retry once; if it repeats, tell the operator."),
     "account_not_connected": (
@@ -123,11 +132,37 @@ NEXT_STEP: dict[str, str] = {
         "obtain approval of the new terms."
     ),
     "cancellation_terms_unavailable": (
-        "The cancellation fee cannot be verified. Nothing was cancelled. Check this reservation in Uber's app."
+        "The cancellation fee cannot be verified. Nothing was cancelled. The person can cancel in the Uber app, which "
+        "shows any fee."
     ),
     "booking_state_invalid": (
         "The booking ledger cannot be read safely. Booking is stopped; ask the operator to recover its state."
     ),
+}
+
+_PAYMENT = "Uber did not accept the payment method: the person can fix it in the Uber app or choose another one."
+_IDENTITY = "Uber wants the person to verify themselves first, which only works in the Uber app."
+# Why Uber refused a request: the types its web app handles by asking the rider to change something and request again,
+# so no ride exists. The types missing here on purpose say no such thing (RAW, UNKNOWN, ORDER_CONFLICT,
+# ORDER_NOT_FOUND, STUNT_TIME_NOT_AVAILABLE), and neither does one Uber adds later: those stay outcome_unknown.
+UBER_REFUSALS: dict[str, str] = {
+    "ADD_PAYMENT": _PAYMENT,
+    "ARREARS": "Money from an earlier trip is owed (uber_account shows it): the person can pay it in the Uber app.",
+    "CARD_EXPIRED": _PAYMENT,
+    "CASH_BLOCKED": _PAYMENT,
+    "CHECKOUT_ACTION": "The payment needs a check (such as the bank's confirmation) that only the Uber app can do.",
+    "FARE_EXPIRED": "Uber no longer honours the approved price: preview again and ask the person to approve it.",
+    "INSUFFICIENT_FUNDS": _PAYMENT,
+    "MOBILE_CONFIRMATION": _IDENTITY,
+    "OVERLAPPING_SCHEDULE": "Another ride is booked for this time: check uber_trips.",
+    "PAYMENT_ERROR_FRAMEWORK": _PAYMENT,
+    "PAYMENT_INVALID": _PAYMENT,
+    "PAYMENT_NOT_SUPPORTED": _PAYMENT,
+    "VERIFY_CC_ONLY": _PAYMENT,
+    "VERIFY_CPF": _IDENTITY,
+    "VERIFY_NATIONAL_ID": _IDENTITY,
+    "VERIFY_SOCIAL": _IDENTITY,
+    "VOUCHER_OUT_OF_POLICY": "The voucher does not cover this ride: the person can choose another payment method.",
 }
 
 RETRYABLE = frozenset({"busy", "upstream_error", "internal_error"})
@@ -138,7 +173,14 @@ SPENT = (
     "ask the person."
 )
 AGENT_INPUT_CODES = frozenset(
-    {"invalid_argument", "place_not_found", "option_not_found", "payment_not_found", "confirm_invalid"}
+    {
+        "invalid_argument",
+        "place_not_found",
+        "terminal_needed",
+        "option_not_found",
+        "payment_not_found",
+        "confirm_invalid",
+    }
 )
 # Outcomes of the money tools that are answers, not service failures (status's last_error ignores them).
 DECISION_CODES = frozenset(
@@ -146,6 +188,7 @@ DECISION_CODES = frozenset(
         "over_cap",
         "price_rose",
         "trip_active",
+        "request_unsettled",
         "person_declined",
         "person_unreachable",
         "no_active_trip",
@@ -192,6 +235,8 @@ class UberError(Exception):
         out: dict[str, Any] = {"code": self.code, "next_step": next_step, "retryable": self.code in RETRYABLE}
         if self.code == "uber_refused" and self.detail and UBER_KEY.match(self.detail):
             out["uber_error"] = self.detail
+            if self.detail in UBER_REFUSALS:
+                out["next_step"] = f"Uber did not accept the request; nothing was booked. {UBER_REFUSALS[self.detail]}"
         if self.spent:
             out.update(next_step=SPENT if self.spent == "earlier" else f"{next_step} {SPENT}", retryable=False)
         if self.extra:

@@ -24,6 +24,8 @@ NEAR_TTL = 3600  # the rider's approximate position (Uber's own guess) is re-rea
 SAVED_TTL = 600
 # A place just looked up is the same place in the preview and the booking that follow.
 LOOKUP_TTL, LOOKUPS = 600, 64
+AT_TERMINAL = 500  # metres: a place this near one of the airport's terminals is that terminal
+TERMINAL = re.compile(r"\bterminal\s*-?\s*(\d+[a-z]?|[a-z])\b|\bt\s?(\d+[a-z]?)\b", re.IGNORECASE)
 MAX_STOPS = 4  # before the drop-off: Uber's web app takes five destinations
 
 
@@ -70,6 +72,45 @@ def terminals(raw: Any, airlines: bool = True) -> list[dict[str, Any]] | None:
     if not airlines:
         out = [{k: v for k, v in g.items() if k != "airlines"} for g in out]
     return out or None
+
+
+def terminal_choice(text: str, match: dict[str, Any]) -> list[dict[str, Any]] | None:
+    """The terminals to choose from, when ``match`` is an airport with several and nothing says which one: Uber's point
+    for the airport can be far from all of them, and a search for the airport can answer with any of them.
+    A point or a saved place is the person's own choice."""
+    raw = match["raw"]
+    found = terminals(raw.get("airportTerminals"), airlines=False) or []
+    if len(found) < 2 or match["matched_by"] in ("coordinates", "saved_place"):
+        return None
+    nearest = min(found, key=lambda t: _metres(raw["coordinate"], t))
+    if _metres(raw["coordinate"], nearest) > AT_TERMINAL:
+        return found
+    return None if match["matched_by"] == "place_id" or _names(text, nearest["name"]) else found
+
+
+def _names(text: str, terminal: str) -> bool:
+    """Whether ``text`` names this terminal: the same number or letter, or its whole name where it has neither."""
+
+    def marks(s: str) -> set[str]:
+        return {(m[1] or m[2]).casefold() for m in TERMINAL.finditer(s)}
+
+    return marks(text) == marks(terminal) if marks(terminal) else terminal.casefold() in text.casefold()
+
+
+def _metres(a: dict[str, Any], b: dict[str, Any]) -> float:
+    lat = math.radians(b["latitude"] - a["latitude"])
+    lng = math.radians(b["longitude"] - a["longitude"]) * math.cos(math.radians(a["latitude"]))
+    return 6371000 * math.hypot(lat, lng)
+
+
+def _named(hits: list[dict[str, Any]], text: str) -> list[dict[str, Any]]:
+    """``hits`` with the first one called exactly ``text`` in front: Uber can rank an airline's desk above the airport.
+    Failing that, one that only adds the airport's code, as in "(ABC)"."""
+    wanted = " ".join(text.casefold().split())
+    names = [" ".join(str(hit.get("addressLine1") or "").split()) for hit in hits]
+    bare = [re.sub(r"\s*\([A-Z]{3}\)$", "", name) for name in names]
+    at = next((i % len(hits) for i, name in enumerate([*names, *bare]) if name.casefold() == wanted), 0)
+    return [*hits[at : at + 1], *hits[:at], *hits[at + 1 :]]
 
 
 def trip_location(raw: dict[str, Any]) -> dict[str, Any]:
@@ -269,6 +310,7 @@ class Places:
         hits = self.search(text, near, kind)
         if not hits:
             raise UberError("place_not_found", log_detail="no search hits")
+        hits = _named(hits, text)
         top = hits[0]
         raw = self.resolve_id(top["id"], top.get("provider") or "google_places", top.get("source") or "SEARCH")
         return {

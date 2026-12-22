@@ -70,6 +70,7 @@ def test_an_approval_without_stops_does_not_cover_any(booking_service, fake):
 
 
 def test_a_dearer_way_needs_a_new_approval_with_its_stops(booking_service, fake):
+    fake.quote_ttl = None  # Uber does not hold the approved price
     token = booking_service.request_ride(*ARGS, None, STOPS)["confirm_token"]
     fake.prices["UberX"] = 5600
     with pytest.raises(UberError) as exc:

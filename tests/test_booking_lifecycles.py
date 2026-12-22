@@ -78,6 +78,7 @@ def test_replay_is_input_kind_and_account_scoped(tmp_path, booking_service, fake
 
 
 def test_price_rise_replay_keeps_the_original_new_approval(booking_service, fake):
+    fake.quote_ttl = None  # Uber does not hold the approved price
     svc = booking_service
     token = preview(svc)["confirm_token"]
     fake.prices["UberX"] = 5500
@@ -137,7 +138,6 @@ def test_freeze_during_quote_is_checked_in_atomic_admission(booking_service, fak
         (200, {"data": {"tripRequest": {"errorCode": []}}}, "unknown"),
         (200, {"data": {"tripRequest": {"errorCode": "bad code"}}}, "unknown"),
         (200, {"data": {"tripRequest": {"uuid": fx.TRIP, "errorCode": "REFUSAL"}}}, "unknown"),
-        (200, {"data": {"tripRequest": {"uuid": fx.TRIP, "plusOne": {"x": 1}}}}, "unknown"),
         (200, {"data": {"tripRequest": {"errorCode": "REFUSAL", "checkoutActionParameters": {"x": 1}}}}, "unknown"),
         (200, {"data": {"tripRequest": {"errorCode": "REFUSAL"}}, "errors": [{"message": "partial"}]}, "unknown"),
         (200, {"data": {"tripRequest": {"uuid": fx.TRIP}}, "errors": [{"message": "partial"}]}, "unknown"),
@@ -550,7 +550,7 @@ def test_separate_processes_serialize_tokens_and_cap(tmp_path, same_token):
             child.join()
         assert child.exitcode == 0
     outcomes = sorted([results.get(timeout=5), results.get(timeout=5)])
-    assert outcomes == (["accepted", "accepted"] if same_token else ["accepted", "over_cap"])
+    assert outcomes == (["accepted", "accepted"] if same_token else ["accepted", "request_unsettled"])
     assert sink.read_bytes() == b"effect\n" and svc.ledger.spent_24h("XXD") == 5000
 
 

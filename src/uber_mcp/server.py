@@ -16,6 +16,7 @@ import functools
 import hashlib
 import json
 import logging
+import math
 import threading
 import time
 from collections.abc import Callable
@@ -46,7 +47,7 @@ from .connections import Connections, ConnectionsConfig
 from .errors import AGENT_INPUT_CODES, DECISION_CODES, TRANSIENT, UberError
 from .identity import build_identity
 from .logs import ToolCallLog, stamp_handlers, uvicorn_log_config
-from .places import MAX_STOPS, Places, matched, view
+from .places import MAX_STOPS, Places, matched, terminal_choice, view
 from .session import Session
 from .state import StateStore, iso
 from .uber import PARTIAL, Transport, Uber
@@ -82,9 +83,10 @@ UVICORN: dict[str, Any] = {"access_log": False, "timeout_keep_alive": 65}
 INSTRUCTIONS = """\
 Uber rides for the signed-in rider: places, live prices, rides, reservations and trip history.
 
-Places & prices: pickup/drop-off accept saved labels, place IDs (ChIJ...), 'lat,lng' (use terminal lat,lng at
-airports), or free text (verify echoed match). price.kind "fixed" is upfront; "range" is a metered high-end estimate.
-Future rides require pickup_at (with offset) + IANA timezone and Reserve quotes (no driver guarantee).
+Places & prices: pickup/drop-off accept saved labels, place IDs (ChIJ...), 'lat,lng', or free text (verify echoed
+match). Airports with several terminals need one: pass its lat,lng. price.kind "fixed" is upfront; "range" is a
+metered high-end estimate. Future rides require pickup_at (with offset) + IANA timezone and Reserve quotes (no
+driver guarantee).
 
 Money & car safety: requesting, reserving or cancelling spends money / sends a car. Always preview first (no confirm),
 show ride, route, time/zone, price/fees, payment and terms, wait for explicit yes, then confirm (uber_reserve_ride
@@ -197,6 +199,10 @@ class UberService:
         when = reservations.pickup_time(pickup_at, timezone) if pickup_at is not None else None
         pick_up, on_the_way, drop_off = self.places.resolve_way(pickup, stops, dropoff)
         between = [stop["raw"] for stop in on_the_way]
+        sides = [("pickup", pickup, pick_up), ("dropoff", dropoff, drop_off)]
+        sides[1:1] = [(f"stop_{n}", stops[n - 1], stop) for n, stop in enumerate(on_the_way, 1)] if stops else []
+        undecided = [side for side, text, match in sides if terminal_choice(text, match)]
+        terminal = {"terminal_needed": undecided} if undecided else {}
         pay = self.account.payment(payment)
         if when is not None:
             quote = reservations.Reservations(self.uber).quote(pick_up["raw"], drop_off["raw"], pay, when)
@@ -208,6 +214,7 @@ class UberService:
                 "booking": self.booking.caps(brief=True),
                 **matched("pickup", pick_up),
                 **matched("dropoff", drop_off),
+                **terminal,
                 **self._sign_in_notice(),
             }
             return out_reserve
@@ -229,6 +236,7 @@ class UberService:
             **matched("pickup", pick_up),
             **{k: v for n, stop in enumerate(on_the_way, 1) for k, v in matched(f"stop_{n}", stop).items()},
             **matched("dropoff", drop_off),
+            **terminal,
             **self._sign_in_notice(),
         }
         return out
@@ -262,7 +270,15 @@ class UberService:
         status = data.get("status")
         if not isinstance(status, dict):
             raise UberError("schema_changed", log_detail="status not an object")
-        return rides.status_view(status, partial=bool(data.get(PARTIAL)))
+        out = rides.status_view(status, partial=bool(data.get(PARTIAL)))
+        if out.get("active") is False:
+            wait = 0.0
+            with contextlib.suppress(UberError):  # a damaged ledger stops booking, not looking
+                wait = self.booking.ledger.unsettled()
+            if wait:  # a ride just requested may be missing here only for now
+                del out["active"]
+                out["unsettled_request"] = {"retry_after_s": math.ceil(wait)}
+        return out
 
     def trip_list(
         self, limit: int, cursor: str | None, include_details: bool = False, timezone: str | None = None
@@ -681,7 +697,8 @@ def create_server(
     ) -> dict[str, Any]:
         """Every ride option Uber offers for this trip right now: name, tier, seats, live price (fixed upfront
         price, or a range for a metered taxi), pickup ETA and arrival time, with the pickup and drop-off as Uber
-        matched them (check them; free-text matches list alternatives). For a future pickup supply pickup_at AND
+        matched them (check them; free-text matches list alternatives). terminal_needed names airport sides without a
+        terminal: ask which one and price again with its lat,lng. For a future pickup supply pickup_at AND
         timezone: returns native Reserve prices and terms, never current fares. Read-only; use uber_request_ride
         for now, uber_reserve_ride for future pickup."""
         return await call(
@@ -708,8 +725,9 @@ def create_server(
     ) -> dict[str, Any]:
         """Request a real Uber ride, in two calls. Without confirm: a preview with the current price, the places,
         the payment method and a confirm_token; nothing is booked. With confirm (after the person's explicit yes to
-        that preview, same arguments): books it, unless the price rose (a fresh preview comes back instead) or a
-        cap would be passed. Sends a car and charges the payment method."""
+        that preview, same arguments): books it at no more than the approved price; if the price rose and the
+        approved quote ran out, a fresh preview comes back instead. payment_check true: booked, but the person must
+        confirm the payment in the Uber app now. Sends a car and charges the payment method."""
         binding = {"inputs": Booking.ride_inputs(pickup, dropoff, option, payment, stops)}
         work = (UberService.request_ride, pickup, dropoff, option, payment, confirm, stops)
         return await confirmed("uber_request_ride", ctx, "rq", confirm, binding, *work)
@@ -752,7 +770,8 @@ def create_server(
         """Native Uber Reserve. First call: pickup, dropoff, option, exact ISO pickup_at with offset, IANA timezone,
         optional payment. Returns a preview only. Show the full date/time/zone, route, fare, payment and terms and
         wait for approval. Second call: ONLY confirm=<token>; submits that stored proposal after fresh checks.
-        If the price rose, nothing is submitted; review the returned fresh preview and obtain approval again.
+        If the price rose and the approved quote ran out, nothing is submitted; review the returned fresh preview
+        and obtain approval again.
         Never retry an unknown outcome. Uber holding a reservation does not guarantee a driver. No flight tracking,
         recurring rides, specialty products or automatic replacement bookings."""
         work = (UberService.reserve_ride, pickup, dropoff, option, pickup_at, timezone, payment, confirm)
@@ -793,10 +812,11 @@ def create_server(
         ] = None,
     ) -> dict[str, Any]:
         """Read a fresh snapshot of the current ride. trip.pickup_arrival gives the car's state, eta_minutes
-        and estimated_at when approaching pickup; arrived means the car is already there. Once OnTrip,
+        and estimated_at when approaching pickup; arriving means nearly there, arrived that it is there. Once OnTrip,
         trip.destination_arrival gives eta_seconds and estimated_at for destination arrival. checked_at is when
         the server read the estimate; times use ISO 8601 UTC and estimates can change. Missing estimates are
-        unavailable, never zero. Also driver, car/plate, PIN, fare and stops. active false: there is no ride.
+        unavailable, never zero. Also driver, car/plate, PIN, fare and stops. active false: there is no ride;
+        unsettled_request: one was just requested and may not show yet.
         Use this same read-only tool for 'when will my car arrive?' and 'when will we reach the destination?'.
         To follow a ride, repeat with wait_seconds and last_phase: it returns early, with changed true, once a driver
         is found, arrives, starts the trip or it ends."""

@@ -28,8 +28,9 @@ operation the way [docs/uber-web-api.md](docs/uber-web-api.md) describes. Fixtur
   other tool not marked read-only.
 - **Booking lives only in `booking.py`.** `TripRequest` and `TripCancel` go out only through
   `Uber.graphql(..., money=True)` from there, and only after a preview, a single-use confirm token bound to the
-  preview's arguments, a fresh price no higher than the approved one, both caps, the freeze check and the
-  one-ride-at-a-time check, with every attempt in `audit.jsonl`. Only a transient read failure before anything is
+  preview's arguments, a price no higher than the approved one (a fresh quote, or the approved quote while Uber's own
+  expiry says it holds), both caps, the freeze check, the one-ride-at-a-time check and no other request in the
+  last minutes, with every attempt in `audit.jsonl`. Only a transient read failure before anything is
   decided or sent leaves the token usable; it is used up in the same write that records the attempt. Weakening any of
   these, or adding a way to book around them (scheduled rides, tips, other payment flows), is a design change: argue it
   in the pull request.
@@ -37,7 +38,8 @@ operation the way [docs/uber-web-api.md](docs/uber-web-api.md) describes. Fixtur
   binding, market-returned terms and the same caps. `TripCancel(current=False, uuid=reservationUUID)` cancels it;
   its fee lookup uses the separate `jobUUID`. Never interchange those IDs. Native operations are documented in
   `docs/uber-web-api.md`; new money flows need explicit design and safety-test changes.
-- An outcome that may have reached Uber is `outcome_unknown`, never retried by the server. Reserve attempts persist
+- An outcome that may have reached Uber is `outcome_unknown`, never retried by the server. Only the refusal types in
+  `errors.py` `UBER_REFUSALS` make a GraphQL error a refusal: add one only with evidence that no ride exists then. Reserve attempts persist
   before submission and hold their authorization until a verified result or explicit operator resolution. Monetary
   actions serialize per account across processes. Background reservation monitoring is read-only.
 - `tests/test_login_safety.py`: the sign-in window shows only Uber's pages (and Google's or Apple's sign-in) and

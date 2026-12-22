@@ -3,10 +3,11 @@
 Every money action is two calls. The first only previews: a fresh price, the places, the payment method, and a
 single-use ``confirm_token`` bound to exactly those inputs. Only a second call with that token acts, and only if:
 booking is on (both caps configured) and not frozen; no ride is active; the token is unused, unexpired and the
-inputs are the same; a fresh quote for the same option is not above the price the person approved (for a metered
-taxi, the range's high end); and the ride stays within the per-ride cap and the 24-hour total. Every attempt is
-appended to ``audit.jsonl``. Cancelling previews too (with Uber's cancellation fee) and works even when booking is
-frozen.
+inputs are the same; the price is not above the one the person approved (a fresh quote for the same option, or the
+approved quote itself while Uber still honours it; for a metered taxi, the range's high end); no other request was
+sent moments ago that Uber's status may not show yet; and the ride stays within the per-ride cap and the 24-hour
+total. Every attempt is appended to ``audit.jsonl``. Cancelling previews too (with Uber's cancellation fee) and works
+even when booking is frozen.
 """
 
 from __future__ import annotations
@@ -29,13 +30,21 @@ from .account import Account
 from .config import Money, Settings
 from .errors import NEXT_STEP, TRANSIENT, UBER_KEY, UberError
 from .fsio import atomic_write_json, locked
-from .places import Places, matched, trip_location
+from .places import Places, matched, terminal_choice, trip_location
 from .uber import Uber
 
 log = logging.getLogger(__name__)
 
 TOKEN_TTL = 10 * 60  # a preview waits this long for the person's yes; the price is re-checked at confirm anyway
 WINDOW = 24 * 3600
+QUOTE_MARGIN = 10  # an approved quote with less than this left is not booked any more
+# After a ride request, answered or not, an idle status is not yet proof that no car is coming. Uber takes seconds to
+# show a ride it accepted; this leaves ample room, and then the check for an active ride decides.
+UNSETTLED = 180
+PAYMENT_CHECK = (
+    "Uber accepted this but wants a payment check (such as the bank's confirmation) that only the Uber app can do. "
+    "Tell the person to open the Uber app now, or Uber may cancel it."
+)
 SETTLED_TTL = 48 * 3600  # a settled request, with its places, is replayable this long and then removed
 LAST_CHECKS = 4  # tries at a final answer for a reservation whose pickup is more than a day past
 CANCELLED = reservations.CANCELLED
@@ -45,19 +54,38 @@ def request_effect(answer: Any) -> str:
     """Only called after Uber has qualified the complete money HTTP/GraphQL envelope."""
     if not isinstance(answer, dict):
         return "unknown"
-    continuation = any(answer.get(k) not in (None, False, {}, []) for k in ("checkoutActionParameters", "plusOne"))
     code, target = answer.get("errorCode"), answer.get("uuid")
     if code not in (None, "") and (not isinstance(code, str) or not UBER_KEY.fullmatch(code)):
         return "unknown"
     if target not in (None, "") and (not isinstance(target, str) or not reservations.TRIP_ID.fullmatch(target)):
         return "unknown"
-    if continuation:
-        return "unknown"
+    # A trip id is the ride, whatever Uber still wants to ask the rider about it (its web app reads it the same way).
     if isinstance(target, str) and reservations.TRIP_ID.fullmatch(target) and not code and not answer.get("errorKey"):
         return "accepted"
+    if any(answer.get(k) for k in ("checkoutActionParameters", "plusOne")):
+        return "unknown"
     if target in (None, "") and isinstance(code, str) and UBER_KEY.fullmatch(code):
         return "refused"
     return "unknown"
+
+
+def refusal(answer: dict[str, Any]) -> UberError:
+    key = answer.get("errorKey")
+    return UberError("uber_refused", key if isinstance(key, str) and UBER_KEY.fullmatch(key) else answer["errorCode"])
+
+
+def approved_quote(pending: dict[str, Any], fresh: dict[str, Any], now: float) -> dict[str, Any] | None:
+    """The option at exactly the price and quote the person approved, when the price rose since and Uber's own expiry
+    says it still honours that quote; None when only the fresh price can be booked."""
+    approved, price, quote = pending["price"], fresh.get("price") or {}, pending.get("quote")
+    if not isinstance(quote, dict) or approved.get("kind") != "fixed" or price.get("kind") != "fixed":
+        return None
+    cents, until = price.get("cents"), quote.get("held_until")
+    if price.get("currency") != approved["currency"] or type(cents) is not int or cents <= approved["cents"]:
+        return None
+    if not quote.get("meta") or not isinstance(until, int | float) or until <= now + QUOTE_MARGIN:
+        return None
+    return {**fresh, "price": approved, "_quote": {**quote, "expires_at": until - QUOTE_MARGIN}}
 
 
 def error_result(exc: UberError) -> dict:
@@ -274,6 +302,23 @@ class Ledger:
             )
         )
 
+    @staticmethod
+    def _unsettled(data: dict, now: float) -> float:
+        """Seconds until an idle status can be trusted again after the last ride request that Uber accepted or left
+        without an answer; 0 when it can. A ride cancelled here since is over."""
+        attempts = data.get("action_attempts", {}).values()
+        over = {a["target"] for a in attempts if a["kind"] == "cx" and (a["acknowledged"] or a["observed_cancelled"])}
+        waits = (
+            a["at"] + UNSETTLED - now
+            for a in attempts
+            if a["kind"] == "rq"
+            and (a["effect"] == "unknown" or (a["effect"] == "accepted" and a["result"]["ok"]["trip_id"] not in over))
+        )
+        return max(0, min(UNSETTLED, max(waits, default=0)))
+
+    def unsettled(self) -> float:
+        return self._read(lambda d: self._unsettled(d, self._clock()))
+
     def begin_action(self, token, kind, binding, approval, *, authorization=None, caps=None, failure=None):
         """Consume approval, result and hold in the same fresh durable replacement; caller owns action."""
 
@@ -303,6 +348,8 @@ class Ledger:
                     for a in (data.get("reservation_attempts") or {}).values()
                 ):
                     raise UberError("outcome_unknown")
+                if self._unsettled(data, self._clock()):
+                    raise UberError("request_unsettled")
             target = approval.get("trip") if kind == "cx" else approval.get("reservation")
             if (
                 kind != "rq"
@@ -328,6 +375,7 @@ class Ledger:
                 attempt["authorization"] = authorization
             else:
                 attempt.update(target=target, acknowledged=False, observed_cancelled=False)
+            attempt["approval"].pop("quote", None)  # served its purpose, or never will
             data["action_schema"] = 1
             data.setdefault("action_attempts", {})[token] = attempt
             return attempt
@@ -621,6 +669,10 @@ class Booking:
             raise UberError("outcome_unknown")
         return self.settings.max_fare, self.settings.max_fare_24h
 
+    def _status_settled(self) -> None:
+        if wait := self.ledger.unsettled():
+            raise UberError("request_unsettled", extra={"retry_after_s": math.ceil(wait)})
+
     def _no_active_trip(self) -> None:
         status = self.uber.graphql("GetStatus", {"latitude": 0, "longitude": 0}, strict=True).get("status")
         if not isinstance(status, dict) or "trip" not in status:
@@ -630,6 +682,10 @@ class Booking:
         if trip is None:
             if client_status != "Looking":
                 raise UberError("schema_changed", log_detail="unrecognized idle clientStatus")
+            if rides.active_trips(status):
+                raise UberError("trip_active")
+            if rides.unidentified(status):
+                raise UberError("schema_changed", log_detail="a listed trip without its id")
             return
         if not isinstance(trip, dict) or not isinstance(trip.get("uuid"), str) or not trip["uuid"]:
             raise UberError("schema_changed", log_detail="malformed active trip")
@@ -762,6 +818,7 @@ class Booking:
                 return replay
         if confirm is None:
             per_ride, per_24h = self._enabled()
+            self._status_settled()
             way = (pickup, stops, dropoff)
             return self._preview(inputs, per_ride, per_24h, way=way)
         pending = None
@@ -771,6 +828,7 @@ class Booking:
             if pending is None or pending.get("inputs") != inputs:
                 self.ledger.audit("request", "refused", reason="confirm_invalid")
                 raise UberError("confirm_invalid")
+            self._status_settled()
             self._no_active_trip()
             pick_up, on_the_way, drop_off = pending["pickup"], pending.get("stops") or [], pending["dropoff"]
             if not pending.get("payment"):
@@ -784,6 +842,9 @@ class Booking:
             fresh = self._quote(pick_up, drop_off, pay, pending["option_id"], on_the_way)
             approved = pending["price"]
             fresh_price = fresh["price"]
+            if held := approved_quote(pending, fresh, self.ledger._clock()):
+                self.ledger.audit("request", "approved_quote", approved=approved["cents"], fresh=fresh_price["cents"])
+                fresh, fresh_price = held, held["price"]
             if (
                 fresh_price.get("currency") != approved["currency"]
                 or (fresh_price.get("cents") or 0) > approved["cents"]
@@ -808,8 +869,10 @@ class Booking:
             # Every confirm that books nothing is in the audit log: frozen, over a cap, a ride active, ...
             if exc.code not in ("confirm_invalid", "price_rose"):  # audited above, with their details
                 self.ledger.audit("request", "refused", reason=exc.code)
-            # Nothing was decided or sent when a read failed for the moment: the approval stands until it expires.
-            if pending and pending.get("inputs") == inputs and exc.code not in TRANSIENT:
+            # Nothing was decided or sent when a read failed for the moment, or when an earlier request still has to
+            # show: the approval stands until it expires.
+            passing = exc.code in TRANSIENT or exc.code == "request_unsettled"
+            if pending and pending.get("inputs") == inputs and not passing:
                 self.ledger.begin_action(confirm, "rq", inputs, pending, failure=exc)
                 spent(exc, "now")
             raise
@@ -842,7 +905,7 @@ class Booking:
             authorization={"cents": fresh["price"]["cents"], "currency": fresh["price"]["currency"]},
             caps=(per_ride, per_24h),
         )
-        out = {"requested": True, "ride": rides.public(fresh), "status": None}
+        out: dict[str, Any] = {"requested": True, "ride": rides.public(fresh), "status": None}
         out.update(rides.trip_view(pick_up, drop_off, on_the_way))
         if on_the_way:
             out["next_step"] = (
@@ -886,7 +949,6 @@ class Booking:
         else:
             audit["trip" if kind == "cx" else "reservation"] = attempt["target"]
         self.ledger.audit(action, "started", **audit)
-        refused = False
         evidence = {"source": "unqualified_or_missing_response"}
         try:
             if kind == "rq":
@@ -894,16 +956,11 @@ class Booking:
                 effect = request_effect(answer)
                 if effect == "accepted":
                     out["trip_id"] = answer["uuid"]
+                    if answer.get("checkoutActionParameters"):
+                        steps = (PAYMENT_CHECK, out.get("next_step"))
+                        out.update(payment_check=True, next_step=" ".join(s for s in steps if s))
                 elif effect == "refused":
-                    refused = True
-                    raise UberError(
-                        "uber_refused",
-                        (
-                            answer.get("errorKey")
-                            if isinstance(answer.get("errorKey"), str) and UBER_KEY.fullmatch(answer["errorKey"])
-                            else answer["errorCode"]
-                        ),
-                    )
+                    raise refusal(answer)
                 else:
                     raise UberError("outcome_unknown")
             else:
@@ -913,12 +970,13 @@ class Booking:
             result, effect = {"ok": out}, "accepted"
             evidence = {"source": "qualified_money_response", "acknowledged": True}
         except UberError as exc:
+            refused = kind == "rq" and exc.code == "uber_refused"  # raised only for an answer that says so
             effect = "refused" if refused else ("not_submitted" if exc.not_submitted else "unknown")
             result = error_result(
                 exc if effect != "unknown" else UberError("outcome_unknown", extra={"operation_id": attempt["id"]})
             )
             if refused:
-                evidence = {"source": "qualified_operation_refusal", "error_code": answer["errorCode"]}
+                evidence = {"source": "qualified_operation_refusal", "error_code": exc.detail}
             elif exc.not_submitted:
                 evidence = {"source": "local_before_open", "code": exc.code}
         except Exception:
@@ -961,6 +1019,7 @@ class Booking:
             start, on_the_way, end = self.places.resolve_way(*way)
             resolved = (start["raw"], [stop["raw"] for stop in on_the_way], end["raw"])
             matches = {"pickup": start, **{f"stop_{n}": s for n, s in enumerate(on_the_way, 1)}, "dropoff": end}
+            self._terminals_named(dict(zip(matches, (way[0], *(way[1] or []), way[2]), strict=True)), matches)
         else:
             matches = {}
         pay = payment or self.account.payment(inputs["payment"] or None)
@@ -977,7 +1036,8 @@ class Booking:
                 "dropoff": resolved[2],
                 "option_id": option["id"],
                 "option_name": option.get("name"),
-                "price": {"cents": price["cents"], "currency": price["currency"], "kind": price["kind"]},
+                "price": price,
+                "quote": option["_quote"],
             },
         )
         out = {
@@ -1004,6 +1064,12 @@ class Booking:
         return out
 
     @staticmethod
+    def _terminals_named(texts: dict[str, str], matches: dict[str, dict[str, Any]]) -> None:
+        for side, match in matches.items():
+            if choice := terminal_choice(texts[side], match):
+                raise UberError("terminal_needed", extra={"place": side, "terminals": choice})
+
+    @staticmethod
     def _point(raw: dict[str, Any]) -> dict[str, float]:
         c = raw["coordinate"]
         return {"latitude": c["latitude"], "longitude": c["longitude"]}
@@ -1027,8 +1093,9 @@ class Booking:
             status = self.uber.graphql("GetStatus", {"latitude": 0, "longitude": 0}).get("status")
             if not isinstance(status, dict):
                 raise UberError("schema_changed", log_detail="status missing")
-            trip = status.get("trip") if isinstance(status.get("trip"), dict) else None
-            if not trip or not trip.get("uuid"):
+            trip = rides.to_cancel(status)
+            if trip is None:
+                self._status_settled()  # a ride just requested may be missing here only for now
                 raise UberError("no_active_trip")
             fee = self._fee(trip)
         except UberError as exc:
@@ -1106,6 +1173,8 @@ class Booking:
                 when = reservations.pickup_time(pickup_at, timezone)
                 pick_up = self.places.resolve(pickup, "PICKUP")
                 drop_off = self.places.resolve(dropoff, "DROPOFF", self._point(pick_up["raw"]))
+                matches = {"pickup": pick_up, "dropoff": drop_off}
+                self._terminals_named({"pickup": pickup, "dropoff": dropoff}, matches)
                 start, end = pick_up["raw"], drop_off["raw"]
                 pay = self.account.payment(payment)
                 quote = native.quote(start, end, pay, when)
@@ -1119,7 +1188,7 @@ class Booking:
                     quote,
                     per_ride,
                     per_day,
-                    matches={"pickup": pick_up, "dropoff": drop_off},
+                    matches=matches,
                 )
             if any(v is not None for v in (pickup, dropoff, option, pickup_at, timezone, payment)):
                 raise UberError("invalid_argument", "confirmation takes only the preview's confirm token")
@@ -1137,6 +1206,9 @@ class Booking:
                 quote = native.quote(pending["pickup"], pending["dropoff"], pay, pending["when"])
                 selected = rides.pick(quote["options"], pending["option_id"])
                 approved, fresh = pending["price"], selected.get("price") or {}
+                if held := approved_quote(pending, selected, self.ledger._clock()):
+                    self.ledger.audit("reserve", "approved_quote", approved=approved["cents"], fresh=fresh["cents"])
+                    selected, fresh = held, held["price"]
                 if fresh.get("currency") != approved["currency"] or (fresh.get("cents") or 0) > approved["cents"]:
                     self.ledger.audit(
                         "reserve",
@@ -1219,23 +1291,19 @@ class Booking:
                     "tripRequest"
                 )
             except UberError as exc:
-                state = "not_sent" if exc.not_submitted else "unknown"
+                refused = exc.code == "uber_refused"
+                state = "refused" if refused else "not_sent" if exc.not_submitted else "unknown"
                 self.ledger.update_attempt(attempt, status=state)
                 self.ledger.audit("reserve", state, attempt=attempt)
+                if refused:
+                    raise
                 if state == "not_sent":
                     raise spent(exc, "now") from None
                 raise UberError("outcome_unknown", extra={"attempt_id": attempt}) from None
             if request_effect(answer) == "refused":
                 self.ledger.update_attempt(attempt, status="refused")
                 self.ledger.audit("reserve", "refused", attempt=attempt)
-                raise UberError(
-                    "uber_refused",
-                    (
-                        answer.get("errorKey")
-                        if isinstance(answer.get("errorKey"), str) and UBER_KEY.fullmatch(answer["errorKey"])
-                        else answer["errorCode"]
-                    ),
-                )
+                raise refusal(answer)
             if request_effect(answer) != "accepted":
                 self.ledger.update_attempt(attempt, status="unknown")
                 raise UberError("outcome_unknown", extra={"attempt_id": attempt})
@@ -1261,6 +1329,8 @@ class Booking:
                     "Uber accepted the reservation; a driver is not guaranteed. Check uber_reservation before pickup."
                 ),
             }
+            if answer.get("checkoutActionParameters"):
+                result.update(payment_check=True, next_step=f"{PAYMENT_CHECK} {result['next_step']}")
             try:
                 result["reservation"] = self.reservation(rid)
             except (UberError, OSError, KeyError, TypeError, ValueError, AttributeError):
@@ -1294,6 +1364,7 @@ class Booking:
                 "option_id": selected["id"],
                 "option_name": selected.get("name"),
                 "price": selected["price"],
+                "quote": selected["_quote"],
                 "terms": quote["terms"],
             },
         )

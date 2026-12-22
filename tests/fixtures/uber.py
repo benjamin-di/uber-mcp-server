@@ -17,6 +17,8 @@ PROFILE = "00000000-0000-4000-8000-0000000000b1"
 TRIP = "00000000-0000-4000-8000-0000000000c1"
 HOME = "ChIJExampleHomePlaceIdAAAA"
 AIRPORT = "ChIJExampleAirportPlaceIdAA"
+HUB = "ChIJExampleHubAirportIdAAA"  # an airport whose own point is at none of its two terminals
+HUB_T1 = "ChIJExampleHubTerminalOneA"
 MALL = "ChIJExampleMallPlaceIdAAAAA"
 
 
@@ -92,22 +94,36 @@ def search(query: str) -> dict[str, Any]:
         {k: v for k, v in place("ChIJExampleMallCarParkAAAA", "Example Mall Car Park", 10.0, 20.0).items()
          if k != "coordinate"},
     ]  # fmt: skip
-    if "airport" in query.lower():
+    if "international" in query.lower() or "xia" in query.lower():
+        names = [("ChIJExampleAirlineDeskAAAA", "Example Airline Desk"), (HUB, "Example International Airport (XIA)")]
+        if "terminal" in query.lower() or "international" not in query.lower():  # "XIA" alone finds a terminal first
+            names = [(HUB_T1, "Terminal 1"), *names]
+        hits = [{k: v for k, v in place(i, n, 0, 0).items() if k != "coordinate"} for i, n in names]
+    elif "airport" in query.lower():
         hits.insert(0, {k: v for k, v in place(AIRPORT, "Example Airport", 10.2, 20.2, tag="AIRPORT").items()
                         if k != "coordinate"})  # fmt: skip
     return {"pudoLocationSearch": hits}
+
+
+def airport_terminals() -> list[dict[str, Any]]:
+    return [
+        {"airline": "Example Air", "terminals": [{"addressLine1": "Terminal 1",
+                                                  "coordinate": {"latitude": 10.21, "longitude": 20.21}}]},
+        {"airline": "Other Air", "terminals": [{"addressLine1": "Terminal 2",
+                                                "coordinate": {"latitude": 10.22, "longitude": 20.22}}]},
+    ]  # fmt: skip
 
 
 def resolve(variables: dict[str, Any]) -> dict[str, Any]:
     pid = variables.get("id")
     if pid == AIRPORT:
         raw = place(AIRPORT, "Example Airport", 10.2, 20.2, tag="AIRPORT")
-        raw["airportTerminals"] = [
-            {"airline": "Example Air", "terminals": [{"addressLine1": "Terminal 1",
-                                                      "coordinate": {"latitude": 10.21, "longitude": 20.21}}]},
-            {"airline": "Other Air", "terminals": [{"addressLine1": "Terminal 2",
-                                                    "coordinate": {"latitude": 10.22, "longitude": 20.22}}]},
-        ]  # fmt: skip
+        raw["airportTerminals"] = airport_terminals()[:1]
+        return {"pudoResolveLocation": raw}
+    if pid in (HUB, HUB_T1):
+        at = (10.2, 20.2) if pid == HUB else (10.2101, 20.2101)
+        raw = place(pid, "Example International Airport" if pid == HUB else "Terminal 1", *at, tag="AIRPORT")
+        raw["airportTerminals"] = airport_terminals()
         return {"pudoResolveLocation": raw}
     if pid == HOME:
         return {"pudoResolveLocation": place(HOME, "Example Home", 10.1, 20.1)}
@@ -122,17 +138,18 @@ def saved() -> dict[str, Any]:
     return {"savedPlaces": [{**home, "savedPlacesMeta": {"label": "Home", "tag": None}}]}
 
 
-def _meta(fare_uuid: str, expires: float, upfront: bool) -> str:
-    meta: dict[str, Any] = {"fareUUID": fare_uuid, "productUuid": fare_uuid}
+def _meta(fare_uuid: str, e5: int, expires: float | None, upfront: bool) -> str:
+    meta: dict[str, Any] = {"fareUUID": f"{fare_uuid}-{e5}", "productUuid": fare_uuid}  # each price its own quote
     if upfront:
-        meta["upfrontFare"] = {"signature": {"expiresAt": int(expires)}}
+        meta["upfrontFare"] = {"signature": {} if expires is None else {"expiresAt": int(expires)}}
     return json.dumps(meta)
 
 
-def products(prices: dict[str, int] | None = None, now: float | None = None) -> dict[str, Any]:
+def products(prices: dict[str, int] | None = None, now: float | None = None, ttl: float | None = 240) -> dict[str, Any]:
     """UberX-like (fixed), Taxi (fixed), Meter Taxi (range) and a reserve-only option; ``prices`` overrides the
     fixed ones (minor units)."""
     now = time.time() if now is None else now
+    ends = None if ttl is None else now + ttl
     prices = {"UberX": 5000, "Taxi": 4500, **(prices or {})}
 
     def product(pid: str, vvid: str, name: str, fare: str, e5: int, upfront: bool, *, available=True) -> dict:
@@ -140,7 +157,7 @@ def products(prices: dict[str, int] | None = None, now: float | None = None) -> 
             "id": vvid, "productUuid": pid, "displayName": name, "description": name, "detailedDescription": None,
             "currencyCode": "XXD", "estimatedTripTime": 1200, "etaInMin": 4, "isAvailable": available, "is3p": False,
             "productClassificationTypeName": "UBERX", "badges": [],
-            "fares": [{"capacity": 4, "fare": fare, "fareAmountE5": e5, "meta": _meta(pid, now + 240, upfront)}],
+            "fares": [{"capacity": 4, "fare": fare, "fareAmountE5": e5, "meta": _meta(pid, e5, ends, upfront)}],
         }  # fmt: skip
 
     ux, tx = prices["UberX"], prices["Taxi"]

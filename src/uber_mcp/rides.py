@@ -12,6 +12,7 @@ import json
 import math
 import re
 import time
+import unicodedata
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -66,11 +67,16 @@ def price(product: dict[str, Any], fare: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def quote_expiry(fare: dict[str, Any], quoted_at: float) -> float:
+def held_until(fare: dict[str, Any]) -> float | None:
+    """Until when Uber itself says it honours this price; None when it does not say."""
     expires = ((_meta(fare).get("upfrontFare") or {}).get("signature") or {}).get("expiresAt")
     if not isinstance(expires, bool) and isinstance(expires, int | float) and math.isfinite(expires) and expires > 0:
         return float(expires)
-    return quoted_at + QUOTE_FALLBACK
+    return None
+
+
+def quote_expiry(fare: dict[str, Any], quoted_at: float) -> float:
+    return held_until(fare) or quoted_at + QUOTE_FALLBACK
 
 
 def options(raw: dict[str, Any], quoted_at: float) -> list[dict[str, Any]]:
@@ -109,6 +115,7 @@ def options(raw: dict[str, Any], quoted_at: float) -> list[dict[str, Any]]:
                     "is3p": bool(p.get("is3p")),
                     "capacity": fare.get("capacity"),
                     "expires_at": quote_expiry(fare, quoted_at),
+                    "held_until": held_until(fare),
                 },
             }
             out.append({k: v for k, v in option.items() if v is not None})
@@ -120,15 +127,16 @@ def public(option: dict[str, Any]) -> dict[str, Any]:
 
 
 def pick(found: list[dict[str, Any]], choice: str) -> dict[str, Any]:
-    """An option by its id, or by name (exact, then prefix, ignoring case and punctuation)."""
+    """An option by its id, or by name in any script (exact, then prefix, ignoring case and punctuation)."""
 
     def squash(s: Any) -> str:
-        return re.sub(r"[^a-z0-9]", "", str(s or "").lower())
+        text = unicodedata.normalize("NFKC", str(s or "")).casefold()
+        return "".join(c for c in text if unicodedata.category(c)[0] in "LMN")
 
     needle = squash(choice)
     for test in (
         lambda o: o["id"] == choice.strip(),
-        lambda o: squash(o.get("name")) == needle,
+        lambda o: needle and squash(o.get("name")) == needle,
         lambda o: needle and squash(o.get("name")).startswith(needle),
     ):
         match = next((o for o in found if test(o)), None)
@@ -192,16 +200,16 @@ def arrivals(trip: dict[str, Any], now: float) -> dict[str, Any]:
             destination["display"] = trip["etaStringShort"]
     elif state in {"WaitingForPickup", "ArrivingAtPickup"}:
         destination = {"state": "not_started"}
-        if state == "ArrivingAtPickup" or driver.get("status") == "Arrived":
+        if driver.get("status") == "Arrived":
             pickup = {"state": "arrived"}
-        else:
-            pickup = {"state": "on_the_way"}
+        else:  # ArrivingAtPickup: there "or shortly will be", so not yet somewhere to walk up to
+            pickup = {"state": "arriving" if state == "ArrivingAtPickup" else "on_the_way"}
             remaining = _duration(trip.get("eta"), 7 * 24 * 60)
             if remaining is not None and mode in {None, "MinutesToPickup"}:
                 pickup.update(eta_minutes=remaining, estimated_at=iso(now + remaining * 60))
             if mode in {None, "MinutesToPickup"} and trip.get("etaStringShort"):
                 pickup["display"] = trip["etaStringShort"]
-    elif state in {"Looking", "Dispatching"}:
+    elif state in {"Looking", "Dispatching", "Holding"}:  # Holding: a cheaper ride waits before Uber looks
         pickup = {"state": "finding_driver"}
         destination = {"state": "not_started"}
     elif state == "Upcoming":
@@ -256,12 +264,48 @@ def phase(state: Any, trip: dict[str, Any] | None, idle: bool) -> str | None:
     return f"{trip.get('clientStatus')}.{pickup}.{hashlib.sha256(who.encode()).hexdigest()[:8]}"
 
 
+def _own_now(trip: Any) -> bool:
+    """``trips`` also lists rides others share with the rider (with a ``shareToken``) and can list later ones."""
+    return (
+        isinstance(trip, dict) and bool(trip) and not trip.get("shareToken") and trip.get("clientStatus") != "Upcoming"
+    )
+
+
+def _listed(status: dict[str, Any]) -> list[dict[str, Any]]:
+    listed = status.get("trips")
+    return [trip for trip in listed if _own_now(trip)] if isinstance(listed, list) else []
+
+
+def active_trips(status: dict[str, Any]) -> list[dict[str, Any]]:
+    """The rides under way, the one to show and act on first: the rider's own, Uber's current one before the others.
+    Uber's current ride always counts, even marked as shared or later: better a ride too many than a second car."""
+    current = status.get("trip")
+    found: dict[str, dict[str, Any]] = {}
+    for trip in [*([current] if isinstance(current, dict) else []), *_listed(status)]:
+        if trip.get("uuid"):
+            found.setdefault(trip["uuid"], trip)
+    return sorted(found.values(), key=lambda trip: not _own_now(trip))
+
+
+def unidentified(status: dict[str, Any]) -> bool:
+    """Uber lists a ride of the rider's without its id: too little to act on, and no proof of an idle account."""
+    return any(not trip.get("uuid") for trip in _listed(status))
+
+
+def to_cancel(status: dict[str, Any]) -> dict[str, Any] | None:
+    """The ride "cancel my ride" means; None when there is none. Never another one in place of a ride without its id."""
+    trip = next(iter(active_trips(status)), None)
+    if unidentified(status) and not _own_now(trip):
+        raise UberError("schema_changed", log_detail="a listed trip without its id")
+    return trip
+
+
 def status_view(status: dict[str, Any], partial: bool = False) -> dict[str, Any]:
     """The ride now. ``active`` is false only on Uber's word (idle, and a trip that was read and is null); with neither
     that nor a ride it is left out: someone checking an uncertain booking must not be told there is none."""
-    trip = status.get("trip")
-    idle = status.get("clientStatus") == "Looking" and "trip" in status and trip is None and not partial
-    trip = trip if isinstance(trip, dict) and trip.get("uuid") else None
+    trip, *others = active_trips(status) or [None]
+    idle = status.get("clientStatus") == "Looking" and "trip" in status and status["trip"] is None and not partial
+    idle = idle and not unidentified(status)
     last = status.get("lastRequest") or {}
     state = status.get("clientStatus")
     out = {
@@ -269,6 +313,7 @@ def status_view(status: dict[str, Any], partial: bool = False) -> dict[str, Any]
         "state": state,
         "phase": phase(state, trip, idle),
         "trip": live_trip(trip) if trip else None,
+        "other_trips": [live_trip(other) for other in others] or None,
         "last_request": last.get("message") or None,
     }
     return {k: v for k, v in out.items() if v is not None}

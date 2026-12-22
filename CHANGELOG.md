@@ -1,5 +1,31 @@
 # Changelog
 
+## [0.12.0] - 2026-12-23
+
+### Changed
+
+- A price that rose since the preview no longer stops a confirmation while Uber still honours the approved quote (about ten minutes for a fixed price): exactly the approved quote is booked, for rides now and for Reserve. A lower price still books at the lower price.
+- `pickup_arrival.state` is `arriving` when the car is nearly there, and `arrived` only once Uber reports the driver at pickup.
+
+### Added
+
+- `terminal_needed`: an airport with several terminals needs one before booking, for the pickup, stops and drop-off. Uber's own point for an airport can be kilometres from its terminals. The error lists the terminals, and `uber_ride_options` marks such sides.
+- `request_unsettled`: for three minutes after requesting a ride now, no other ride now is requested unless that one was cancelled here, so a second car cannot be sent while Uber's status lags. `uber_ride_status` then shows `unsettled_request` instead of saying there is no ride. Reserve is not affected, and no operator is needed.
+- `payment_check`: a ride Uber accepted but wants the payment confirmed for in its app is now reported as booked, with its trip id, instead of as an unknown outcome.
+- `uber_ride_status` shows `other_trips` when more than one ride is under way, and finds a ride Uber lists only there.
+
+### Fixed
+
+- Uber's own refusals (money owed, an expired card, a check to pass) are reported as `uber_refused` with the reason and what to do, and no longer count towards the 24-hour cap.
+- A place called exactly what was searched is taken before Uber's first hit, which could be an airline's desk for an airport's name.
+- Ride options with names in non-Latin scripts are matched by their own name.
+- A ride Uber is holding before it looks for a driver is shown as `finding_driver`.
+
+### Upgrade
+
+- Action required: none.
+- Rollback: compatible with 0.11.1. It reads the same booking file.
+
 ## [0.11.1] - 2026-12-22
 
 ### Security

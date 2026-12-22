@@ -21,10 +21,8 @@ def test_options_cover_fixed_range_and_reserve_only_once_each(service):
     assert by["Elite"]["reserve_only"] is True and "price" not in by["Elite"]
     assert "_quote" not in json.dumps(out)
     assert out["pickup_matched_by"] == "search" and out["pickup_alternatives"]
-    assert out["dropoff"]["terminals"] == [
-        {"name": "Terminal 1", "latitude": 10.21, "longitude": 20.21},
-        {"name": "Terminal 2", "latitude": 10.22, "longitude": 20.22},
-    ]
+    assert out["dropoff"]["terminals"] == [{"name": "Terminal 1", "latitude": 10.21, "longitude": 20.21}]
+    assert "terminal_needed" not in out
     assert out["payment"] == "Visa ••••0000" and out["booking"] == {"enabled": False}
 
 

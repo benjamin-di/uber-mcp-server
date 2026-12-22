@@ -9,7 +9,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from conftest import COOKIES, make_service
 from fixtures import uber as fx
-from test_booking import ARGS, code, preview
+from test_booking import ARGS, code, preview, wait
 from test_reservations import JOB, RESERVATION
 
 from uber_mcp import booking, rides, server
@@ -51,6 +51,7 @@ def test_a_transient_read_failure_keeps_the_approval_usable(booking_service, fak
 
 
 def test_a_kept_approval_still_expires_and_still_has_its_price_ceiling(booking_service, fake):
+    fake.quote_ttl = None  # Uber does not hold the approved price
     svc = booking_service
     token = preview(svc)["confirm_token"]
     fake.override["GetStatus"] = down
@@ -126,6 +127,7 @@ def test_reserve_keeps_its_approval_through_a_transient_failure(reserve, fake):
 
 
 def test_a_decided_reserve_approval_is_spent(reserve, fake):
+    fake.quote_ttl = None  # Uber does not hold the approved price
     svc, args, _ = reserve
     token = svc.reserve_ride(**args)["confirm_token"]
     fake.prices["UberX"] = 5600
@@ -235,6 +237,7 @@ def test_places_leave_the_disk(reserve, fake):
     fake.override["TripRequest"] = {"data": {"tripRequest": {"uuid": fx.TRIP, "errorCode": None}}}
     token = preview(svc)["confirm_token"]
     svc.request_ride(*ARGS, token)
+    wait(svc)
     preview(svc)
     assert "Example Mall" in svc.ledger.path.read_text()
     now = svc.ledger._clock()
@@ -411,7 +414,7 @@ def waiting(svc, monkeypatch):
 def test_waiting_returns_when_the_driver_arrives(service, fake, monkeypatch):
     clock = waiting(service, monkeypatch)
     fake.trip = fx.live_trip()
-    answers = [fx.live_trip(), fx.live_trip(), {**fx.live_trip(), "clientStatus": "ArrivingAtPickup"}]
+    answers = [fx.live_trip(), fx.live_trip(), {**fx.live_trip(), "driver": {"status": "Arrived"}}]
     fake.override["GetStatus"] = lambda _: {"data": fx.status(answers.pop(0))}
     out = service.ride_status(40)
     assert out["changed"] is True and out["trip"]["pickup_arrival"]["state"] == "arrived"
@@ -485,6 +488,7 @@ def test_a_reservation_its_trip_shows_cancelled_no_longer_blocks(reserve, fake):
 
 
 def test_a_higher_reserve_price_ends_the_approval_even_if_the_new_preview_fails(reserve, fake):
+    fake.quote_ttl = None  # Uber does not hold the approved price
     svc, args, _ = reserve
     token = svc.reserve_ride(**args)["confirm_token"]
     activities = fake.override["Activities"]

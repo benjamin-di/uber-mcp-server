@@ -38,7 +38,7 @@ def reserve(booking_service, fake):
            "upfrontFare": {"fare": "XX$50.00"}, "driver": None}  # fmt: skip
 
     def products(_):
-        result = fx.products(fake.prices)
+        result = fx.products(fake.prices, ttl=fake.quote_ttl)
         for tier in result["products"]["tiers"]:
             for product in tier["products"]:
                 product["reserveEnabled"] = True
@@ -93,6 +93,7 @@ def test_immutable_preview_and_confirm(reserve, fake):
 
 
 def test_fresh_price_and_terms_need_new_approval(reserve, fake):
+    fake.quote_ttl = None  # Uber does not hold the approved price
     svc, args, _ = reserve
     preview = svc.reserve_ride(**args)
     fake.prices["UberX"] = 5500
@@ -108,6 +109,7 @@ def test_fresh_price_and_terms_need_new_approval(reserve, fake):
 
 @pytest.mark.parametrize("unchanged_display", [False, True])
 def test_price_rise_returns_the_exact_fresh_preview(reserve, fake, unchanged_display):
+    fake.quote_ttl = None  # Uber does not hold the approved price
     svc, args, _ = reserve
     preview = svc.reserve_ride(**args)
     before = len(fake.sent)
@@ -181,6 +183,7 @@ def test_a_fresh_quote_without_a_currency_is_refused_without_a_preview(reserve, 
 
 
 def test_repriced_reservation_still_obeys_caps(reserve, fake):
+    fake.quote_ttl = None  # Uber does not hold the approved price
     svc, args, _ = reserve
     preview = svc.reserve_ride(**args)
     fake.prices["UberX"] = 10001

@@ -43,17 +43,31 @@ def test_in_car_destination_seconds_are_not_pickup_minutes():
     assert trip["arrive_at"] == "2026-01-01T11:15:00+00:00" and "pickup_eta" not in trip
 
 
-@pytest.mark.parametrize(
-    "state,driver",
-    [
-        ("ArrivingAtPickup", {"status": "Accepted"}),
-        ("WaitingForPickup", {"status": "Arrived"}),
-    ],
-)
-def test_arrived_is_an_explicit_state_not_a_guessed_zero(state, driver):
-    trip = snapshot(state, driver=driver, eta=8)
+@pytest.mark.parametrize("state", ["ArrivingAtPickup", "WaitingForPickup"])
+def test_arrived_is_an_explicit_state_not_a_guessed_zero(state):
+    trip = snapshot(state, driver={"status": "Arrived"}, eta=8)
     assert trip["pickup_arrival"] == {"state": "arrived"}
     assert "pickup_eta" not in trip and trip["destination_arrival"] == {"state": "not_started"}
+
+
+@pytest.mark.parametrize("driver", [{"status": "Accepted"}, None])
+def test_nearly_there_is_not_there_yet(driver):
+    trip = snapshot("ArrivingAtPickup", driver=driver, eta=2, etaStringShort="2 min")
+    assert trip["pickup_arrival"] == {
+        "state": "arriving",
+        "eta_minutes": 2,
+        "estimated_at": "2026-01-01T11:02:00+00:00",
+        "display": "2 min",
+    }
+    phases = {
+        rides.phase("ArrivingAtPickup", {**fx.live_trip(), "clientStatus": "ArrivingAtPickup", "driver": d}, False)
+        for d in ({"name": "D"}, {"name": "D", "status": "Arrived"})
+    }
+    assert len(phases) == 2  # someone waiting for the car hears both
+
+
+def test_a_ride_uber_is_holding_is_still_looking_for_a_driver():
+    assert snapshot("Holding")["pickup_arrival"] == {"state": "finding_driver"}
 
 
 def test_stale_driver_arrived_does_not_override_on_trip():

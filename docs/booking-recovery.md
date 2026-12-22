@@ -17,9 +17,14 @@ token answers `confirm_invalid`). Unresolved attempts and cancellations stay. Re
 Only a demonstrated failure before entering the provider opener proves non-submission. After that
 boundary, transport failures, remote authentication errors, generic GraphQL errors, partial data,
 unsupported HTTP responses and missing/malformed results remain unknown. A clean HTTP-200 GraphQL
-TripRequest result with a valid operation errorCode and no UUID or continuation proves refusal.
-A UUID with a contradiction does not prove acceptance. TripCancel true acknowledges cancellation;
-false or null does not prove refusal. No unknown mutation is automatically retried.
+TripRequest result with a valid operation errorCode and no UUID or continuation proves refusal, and so
+does an HTTP-200 answer without data whose GraphQL errors all carry a refusal type of Uber's that the
+server knows. A UUID with an error code or beside GraphQL errors does not prove acceptance; a UUID with
+only a payment check to do does. TripCancel true acknowledges cancellation;
+false or null does not prove refusal. No unknown mutation is automatically retried. An unknown or
+accepted ride request blocks another ride now for three minutes, unless it was cancelled here; then
+Uber's status decides whether a ride is active.
+It needs no operator for that, only to release its held fare before the 24 hours are over.
 
 An acknowledged cancellation and a subsequently observed cancelled target are separate facts.
 Another cancellation approval for that exact target is barred after unknown, acknowledgement or

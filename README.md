@@ -68,12 +68,12 @@ These commands run the latest release from PyPI ([`uber-mcp`](https://pypi.org/p
 | Tool | What it does |
 |---|---|
 | `uber_places(query, near)` | No query: your saved places (Home and any you named, with their labels). With a query: Uber's place search around `near` (`lat,lng` or a saved place's label), else around Uber's guess of your position. Each place has an `id` (a Google place id), a name, an address and, for airports, the terminals per airline. |
-| `uber_ride_options(pickup, dropoff, payment, pickup_at, timezone, stops)` | Every ride option Uber offers for the trip right now: name, tier, seats, live `price`, pickup ETA, arrival time and badges, with the pickup and drop-off as Uber matched them (`*_matched_by`, and `*_alternatives` for a free-text match), `quote_expires_at`, the payment method and the server's booking caps. Read-only. |
+| `uber_ride_options(pickup, dropoff, payment, pickup_at, timezone, stops)` | Every ride option Uber offers for the trip right now: name, tier, seats, live `price`, pickup ETA, arrival time and badges, with the pickup and drop-off as Uber matched them (`*_matched_by`, and `*_alternatives` for a free-text match), `quote_expires_at`, the payment method and the server's booking caps. `terminal_needed` names the sides that are an airport with several terminals and none chosen. Read-only. |
 | `uber_reserve_ride(pickup, dropoff, option, pickup_at, timezone, payment, confirm)` | Preview a native future reservation; after approval, call again with **only** `confirm`. See [Reserve](#reserve-a-future-ride). |
 | `uber_reservation(id)` | Read Uber's reservation status, exact pickup time and zone, driver assignment and eventual trip ID. |
 | `uber_cancel_reservation(id, confirm)` | Preview the fee for this reservation; after approval, cancel with the same ID and token. |
-| `uber_request_ride(pickup, dropoff, option, payment, confirm, stops)` | Without `confirm`: a preview (the ride, a fresh price, the places, the payment method, the caps) and a `confirm_token`; nothing is booked. With `confirm` (after the person's yes, same arguments): books it, unless the price rose or a cap would be passed. |
-| `uber_ride_status(wait_seconds 0..45, last_phase)` | The current ride with separate pickup and destination arrival estimates, when checked, driver (name, rating), car/plate, PIN, fare and stops. `active` is false when there is none. With `wait_seconds` it answers as soon as the ride moves on ([Following a ride](#following-a-ride)). |
+| `uber_request_ride(pickup, dropoff, option, payment, confirm, stops)` | Without `confirm`: a preview (the ride, a fresh price, the places, the payment method, the caps) and a `confirm_token`; nothing is booked. With `confirm` (after the person's yes, same arguments): books it at no more than the approved price and within the caps. `payment_check: true` means booked, but Uber wants the payment confirmed in its app. |
+| `uber_ride_status(wait_seconds 0..45, last_phase)` | The current ride with separate pickup and destination arrival estimates, when checked, driver (name, rating), car/plate, PIN, fare and stops. `other_trips` lists any further ride of yours. `active` is false when there is none. With `wait_seconds` it answers as soon as the ride moves on ([Following a ride](#following-a-ride)). |
 | `uber_cancel_ride(confirm)` | Without `confirm`: the ride and Uber's cancellation notice (any fee) with a `confirm_token`; nothing is cancelled. With `confirm`: cancels that ride. |
 | `uber_trips(limit 1..20, cursor, include_details, timezone)` | Upcoming (first page) and past trips, newest first. Optional past-ride details include category, receipt vehicle, route and times. Pages back with `next_cursor`. |
 | `uber_trip(id, timezone, include_receipt, include_map)` | One trip: status, fare, category, receipt vehicle description/year when available, driver, pickup/drop-off/stops, times, distance and duration. Optionally the itemised receipt (fare, fees, tolls, payments) and a (very long) route map link. |
@@ -83,11 +83,13 @@ These commands run the latest release from PyPI ([`uber-mcp`](https://pypi.org/p
 
 A pickup or drop-off can be a saved place's label (`Home`), a place id from `uber_places` (Google place ids such as
 `ChIJ...`, so ids from a Google Maps tool work too), `lat,lng`, or free text (Uber's top match, echoed back with
-alternatives: check it). Airports list their terminals; pass a terminal's `lat,lng` to be set down there.
+alternatives: check it; a place called exactly what you wrote comes first). Uber's own point for an airport can be
+kilometres from its terminals, so an airport with several of them needs one before booking (`terminal_needed`): name
+it ("... Terminal 1") or pass its `lat,lng`.
 
 A price is `{"display": "...", "cents": 4250, "currency": "USD", "kind": "fixed"}` with Uber's own display string:
 
-- `fixed`: Uber's upfront price, held for a few minutes (`quote_expires_at`).
+- `fixed`: Uber's upfront price, held until `quote_expires_at` (about ten minutes).
 - `range`: a metered taxi. The meter decides the fare; `cents` is the range's high end and `low_cents` the low end.
 - `estimate`: neither of the above.
 
@@ -100,7 +102,8 @@ and the `next_step` text tells the assistant what to do ([Troubleshooting](#trou
 Call `uber_ride_status()` for a fresh snapshot. The two estimates are separate:
 
 - Before pickup, `trip.pickup_arrival` reports `on_the_way`, with `eta_minutes`, `estimated_at` and Uber's display
-  text when available. `arrived` means Uber reports that the car is already at pickup. Searching for a driver and
+  text when available, then `arriving` when the car is nearly there and `arrived` once Uber reports the driver at
+  pickup. Searching for a driver and
   future rides do not imply that a car is on the way.
 - Once the trip is underway, `trip.destination_arrival` reports `in_progress`, with `eta_seconds`, `estimated_at`
   and display text when available. The pickup state becomes `picked_up`; no pickup countdown is shown.
@@ -156,7 +159,8 @@ To book, `uber_reserve_ride` first takes the journey, product, exact pickup time
 and returns a preview. Nothing is booked. Review the full date, time, time zone, resolved locations, fare, payment
 and cancellation terms. After your approval, the assistant calls `uber_reserve_ride` with **only** its `confirm`
 token. The server rechecks eligibility, the stored payment, price, terms, caps and nearby reservations before sending
-Uber's native Reserve request. A changed price or policy requires a new preview and approval. No timer on this
+Uber's native Reserve request. A changed policy, or a price that rose after
+the approved quote ran out, requires a new preview and approval. No timer on this
 server dispatches the car: Uber holds the reservation even if this server is offline at pickup time.
 
 `uber_trips` includes upcoming trips and their `reservation_id` where Uber supplies a reservation link. Use
@@ -225,16 +229,21 @@ by `tests/test_safety.py` and `tests/test_booking.py`:
   preview in the app's own prompt (MCP elicitation), which a model cannot answer. Anything but a yes sends nothing and
   ends the preview (`person_declined`). An app that cannot show such a prompt cannot book here (`person_unreachable`),
   so check yours first. Off by default: many apps already ask before tools marked destructive.
-- **Never above the approved price.** At confirm the server asks Uber for a fresh price for the same option. If it is
-  higher, or in another currency, nothing is booked and a fresh preview comes back (`price_rose`) for the person to
-  approve. A lower price books. For a metered taxi the approved price is the range's high end; the meter decides.
+- **Never above the approved price.** At confirm the server asks Uber for a fresh price for the same option and books
+  it if it is not higher. If it rose, the server books the very quote the person approved, for as long as Uber says it
+  honours it (about ten minutes for a `fixed` price). Otherwise, or in another currency, nothing is booked and a fresh
+  preview comes back (`price_rose`) for the person to approve. For a metered taxi the approved price is the range's high end; the meter decides.
   For an `estimate` Uber has not committed to a price, so the final fare can differ from the approved one.
 - **Within the caps.** The ride's price must fit the per-ride cap and, together with the rides this server booked in
   the last 24 hours, the 24-hour cap, in the caps' currency (`over_cap`, with the reason). Cancelled rides still
   count; rides booked in the Uber app do not.
 - **One ride at a time.** A preview or a confirm while a ride is active answers `trip_active`.
 - **No blind retries.** When a request was sent but its answer is lost, the result is `outcome_unknown`: the
-  assistant reads `uber_ride_status`, and the server never repeats a request on its own.
+  assistant reads `uber_ride_status`, and the server never repeats a request on its own. For three minutes after
+  requesting a ride now, with or without an answer, it requests no other ride now unless that one was cancelled here
+  (`request_unsettled`): Uber's status may not show the ride yet, and `uber_ride_status` says so
+  (`unsettled_request`) instead of "no ride". Then the check for an active ride decides. An unanswered request keeps
+  counting towards the 24-hour cap. A later ride can be reserved meanwhile.
 - **Freeze.** `uber-mcp admin freeze [REASON]` stops all booking at once and drops every pending preview;
   `uber-mcp admin unfreeze` resumes within the caps. Cancelling still works while frozen.
 - **Audit log.** Every confirm, booked or not (refused with the reason, started, failed, refused by Uber, succeeded;
@@ -493,18 +502,20 @@ The login service (`ghcr.io/benjamin-di/uber-mcp-login-browser`, `python -m uber
 | `upstream_error` | Uber or the network failed; retry in a minute. |
 | `schema_changed` | Uber changed its web API (a renamed field, a moved endpoint). Check for a newer release, or [open an issue](https://github.com/benjamin-di/uber-mcp-server/issues); `scripts/sync-operations.py` refreshes the GraphQL documents. Other tools may still work. |
 | `place_not_found` | Uber found no place: be more specific, or pass a saved place's label, a place id or `lat,lng`. |
+| `terminal_needed` | The pickup, a stop or the drop-off (`place`) is an airport with several terminals: pass the `lat,lng` of one from `terminals`. Nothing was booked. |
 | `no_rides` | Uber offers no rides for this trip right now; try later or from another pickup. |
 | `option_not_found` | That option is not offered now, or it is reserve-only; pick one from `uber_ride_options`. |
 | `payment_not_found` | No payment method matches; `uber_account` lists them. |
 | `booking_disabled` | Booking is off: set both `UBER_MAX_FARE` and `UBER_MAX_FARE_24H`, or `uber-mcp admin unfreeze`. |
 | `over_cap` | The price is above the per-ride cap or the 24-hour total, or in another currency than the caps (`reason`). Nothing was booked. |
-| `price_rose` | The price went up since the preview; nothing was booked. The answer holds a fresh preview for the person to approve. |
+| `price_rose` | The price went up and Uber no longer honours the approved one; nothing was booked. The answer holds a fresh preview for the person to approve. |
 | `confirm_invalid` | The token is unknown, used, expired (10 minutes), for other arguments, or was dropped by a freeze: preview again. A repeated confirm that booked nothing keeps its first code, with a `next_step` that says to preview again. |
 | `person_declined` | The person did not say yes in the app's prompt; nothing was sent, and the preview is used up. |
 | `person_unreachable` | `UBER_PERSON_CONFIRMS` is on and this app cannot show the prompt: use one that supports MCP elicitation, or the Uber app. |
 | `trip_active` | A ride is already active; it must end or be cancelled first. |
+| `request_unsettled` | A ride was requested less than three minutes ago and Uber's status may not show it yet, so a car may be coming. Nothing was sent; check `uber_ride_status`, and ask again after `retry_after_s`. |
 | `no_active_trip` | There is no ride to cancel. |
-| `uber_refused` | Uber did not accept the request (`uber_error` has Uber's key when it is a plain identifier); nothing was booked. Try in the Uber app. |
+| `uber_refused` | Uber did not accept the request; nothing was booked. `uber_error` has Uber's reason (such as `ARREARS` or `CARD_EXPIRED`) and `next_step` what to do about the known ones. |
 | `outcome_unknown` | A request or cancellation was sent but the answer was lost: check `uber_ride_status` (and `uber-mcp admin audit`) before anything else. |
 | `account_not_connected` | The request named an account this server does not have (or a malformed one): add it and sign it in ([Accounts](#accounts)). Nothing was done. |
 | `connect_unavailable` | This server makes no sign-in links (`UBER_PUBLIC_URL` or the login service is not set): sign in as for `not_signed_in`. |

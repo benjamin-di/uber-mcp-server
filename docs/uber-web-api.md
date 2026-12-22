@@ -91,6 +91,15 @@ page instead. Uber's payments site has a `csid` too, which the server does not n
 takes five destinations in all; its `waypointSpecs` only carry courier tasks and a note to the driver); `Products` takes
 their coordinates the same way and prices the whole way. It answers `tripRequest.uuid` (the trip) or `errorCode` and `errorKey`.
 
+A refusal usually comes as a GraphQL error instead: the web app looks for the first error with `extensions.result`, whose
+`type` is one of `ADD_PAYMENT`, `ARREARS`, `CARD_EXPIRED`, `CASH_BLOCKED`, `CHECKOUT_ACTION`, `FARE_EXPIRED`,
+`INSUFFICIENT_FUNDS`, `MOBILE_CONFIRMATION`, `ORDER_CONFLICT`, `ORDER_NOT_FOUND`, `OVERLAPPING_SCHEDULE`,
+`PAYMENT_ERROR_FRAMEWORK`, `PAYMENT_INVALID`, `PAYMENT_NOT_SUPPORTED`, `RAW`, `STUNT_TIME_NOT_AVAILABLE`, `UNKNOWN`,
+`VERIFY_CC_ONLY`, `VERIFY_CPF`, `VERIFY_NATIONAL_ID`, `VERIFY_SOCIAL` or `VOUCHER_OUT_OF_POLICY`. For the ones in
+`errors.py` `UBER_REFUSALS` it lets the rider fix the cause and request again; the server calls those refused and leaves
+the rest unknown. With a `uuid` the web app counts the request as completed, and opens a payment check when
+`checkoutActionParameters` is there too. This was read from the web app's code; no refusal has been provoked in a test.
+
 Some accounts (seen in India) have an explicit empty `currentUser.profiles` list (`[]`). For them `m.uber.com` still
 prices and books on-demand rides by sending `profileType: "Personal"` with `profileUUID: ""` (`TripRequest` rejects a
 missing `profileUUID` with 400 `BAD_USER_INPUT`), so the server sends those same fields in `Products` and `TripRequest`
@@ -109,9 +118,10 @@ product has `productUuid` (the option's id), `id` (the vehicle view id a request
 
 What kind of price it is:
 
-- **Fixed** (upfront): `meta.upfrontFare` is present, with `signature.expiresAt` (Unix seconds) about 240 seconds
-  after the quote. A request needs the `meta` of a quote that is still valid, which is why the server quotes again at
-  confirm. Without an expiry the server assumes 180 seconds.
+- **Fixed** (upfront): `meta.upfrontFare` is present, with `signature.expiresAt` (Unix seconds) about 600 seconds
+  after the quote, for rides now and for Reserve (earlier about 240). A request needs the `meta` of a quote that is
+  still valid. The server quotes again at confirm and falls back on the approved quote when the price rose. Without an
+  expiry it assumes 180 seconds and never falls back.
 - **Range** (a metered taxi): no `upfrontFare`, and the display is a range such as `40-60`. The meter decides the fare;
   `fareAmountE5` is the range's high end.
 - **Reserve-only**: `isAvailable: false`, or the display `Select Time`. These can be booked ahead in the Uber app
@@ -122,6 +132,8 @@ What kind of price it is:
 - Uber's place search returns Google place ids (`provider: google_places`): mostly `ChIJ...`; the server also accepts
   the other prefixes Google uses (`Ei`, `Eh`, `Gh`, `Ej`, `Ek`, `EX`). The same ids work in Google Maps tools, so an
   agent can pass one from there.
+- The first hit for an airport's name can be an airline's desk or one of the terminals. A hit called exactly what was
+  searched, apart from a code in brackets, is taken first.
 - Search hits and saved places have no coordinates; resolving the id gives them, with the time zone and, for an
   airport, the terminals per airline (the server groups them by terminal).
 - Resolving `latitude`/`longitude` gives the nearest address; the server keeps the point that was asked for, not
@@ -198,8 +210,10 @@ The rider application's `TripFragment` already selects `eta`, `etaStringShort`, 
 pickup**, and adds `etaToDestination` as **seconds from now** to display destination arrival. Do not interchange
 these units or infer numeric durations by parsing the display string. `etaStringShort` can describe either stage.
 
-`WaitingForPickup` is approaching pickup. `ArrivingAtPickup` is rendered as driver arrived by the application;
-`driver.status: Arrived` also means arrived. `OnTrip` is the destination-arrival phase. A zero countdown alone
+`WaitingForPickup` is approaching pickup. `ArrivingAtPickup` covers "has arrived or will be shortly": the server
+reports `arriving`, and `arrived` only for `driver.status: Arrived`. `Holding` is a ride (wait and save) Uber has not
+started matching yet. `trips` lists every ride under way beside the current `trip`, including rides others share with
+the rider, which carry a `shareToken`. `OnTrip` is the destination-arrival phase. A zero countdown alone
 does not establish driver arrival. Searching/dispatching, upcoming and unknown phases must not carry stale ETAs.
 `MinutesToPickup` and `TimeOfDropoff` establish the matching numeric display; hidden, unknown or next-stop modes
 are not presented as pickup or final-destination estimates. Missing mode is supported for older responses.

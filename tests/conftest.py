@@ -51,6 +51,7 @@ class FakeUber:
         self.sent: list[tuple[str, str, dict[str, Any]]] = []
         self.trip: dict[str, Any] | None = None
         self.prices: dict[str, int] = {}
+        self.quote_ttl: float | None = 240  # how long Uber honours an upfront price; None: it does not say
         self.override: dict[str, Any] = {}
 
     def answer(self, operation: str, variables: dict[str, Any]) -> Any:
@@ -63,7 +64,7 @@ class FakeUber:
             "SavedPlaces": fx.saved,
             "PudoLocationSearch": lambda: fx.search(variables.get("query", "")),
             "PudoResolveLocationPudoFragment": lambda: fx.resolve(variables),
-            "Products": lambda: fx.products(self.prices),
+            "Products": lambda: fx.products(self.prices, ttl=self.quote_ttl),
             "Activities": fx.activities,
             "GetTrip": fx.trip,
             "GetArrears": lambda: {"getArrears": {"hasArrears": False, "amountString": None, "tripUUID": None}},
