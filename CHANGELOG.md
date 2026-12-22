@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.12.1] - 2026-12-23
+
+### Fixed
+
+- Trying a sign-in again while another one is open no longer uses up the link: it keeps working once the other sign-in has ended.
+
+### Upgrade
+
+- Action required: None.
+- Rollback: compatible with the previous version.
+
 ## [0.12.0] - 2026-12-23
 
 ### Changed
