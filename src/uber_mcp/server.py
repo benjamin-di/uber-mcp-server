@@ -591,8 +591,11 @@ def create_server(
             "next_step": "Give the person this link and nothing else; authenticate as the owner and choose Connect.",
         }
 
-    async def call(tool: str, fn: Callable[..., T], *args: Any) -> T:
-        """Run ``fn`` (an UberService method) for the caller's own account."""
+    async def _run_for_caller(tool: str, fn: Callable[..., T], *args: Any, record_success: bool = False) -> T:
+        """Run ``fn`` (an UberService method) for the caller's own account.
+
+        Terminal failures are always recorded (except for ``uber_connect``); only the final tool invocation
+        (``record_success=True``) clears prior unresolved errors on success."""
         try:
             service = registry.get(caller_account(header), allow_disconnected=tool == "uber_connect")
         except UberError as exc:
@@ -611,9 +614,13 @@ def create_server(
             if tool != "uber_connect":
                 service.record_outcome(tool, "internal_error")
             raise ToolError(_json({"error": UberError("internal_error").payload()})) from None
-        if tool != "uber_connect":
+        if record_success and tool != "uber_connect":
             service.record_outcome(tool, None)
         return result
+
+    async def call(tool: str, fn: Callable[..., T], *args: Any) -> T:
+        """Run ``fn`` for the caller's own account and record the tool's outcome."""
+        return await _run_for_caller(tool, fn, *args, record_success=True)
 
     async def confirmed(
         tool: str, ctx: Context, kind: str, confirm: str | None, binding: dict[str, Any] | None, *work: Any
@@ -624,7 +631,7 @@ def create_server(
         confirm that could act, and the answer counts only for the token it was asked about."""
         if confirm is None or not settings.person_confirms:
             return await call(tool, *work)
-        name, question = await call(
+        name, question = await _run_for_caller(
             tool,
             lambda s: (question_name(s.account_id, confirm), s.booking.approval_text(kind, confirm, binding)),
         )
@@ -655,7 +662,7 @@ def create_server(
         yes = yes and (answer.content or {}).get("approve") is True
         # After a no, a token that is already gone was used by another confirm meanwhile: the tool then reports that
         # outcome, and can send nothing more.
-        if not yes and await call(tool, lambda service: service.booking.decline(kind, confirm)):
+        if not yes and await _run_for_caller(tool, lambda service: service.booking.decline(kind, confirm)):
             return await call(tool, refuse("person_declined"))
         return await call(tool, *work)
 
@@ -888,16 +895,28 @@ def create_server(
     return mcp
 
 
-def _keepalive_round(registry: Accounts, failed: dict[str, float]) -> None:
+def _keepalive_round(registry: Accounts, failed: dict[str, float], stop: threading.Event | None = None) -> None:
     """Refresh every account whose keep-alive is due, one after the other (the transport paces them)."""
+    if stop is not None and stop.is_set():
+        return
     registry.prune()
+    if stop is not None and stop.is_set():
+        return
     for service in registry.all():
+        if stop is not None and stop.is_set():
+            return
         try:
             service.renew_sign_in()  # first: a keep-alive with an ended cookie would end the sign-in
+            if stop is not None and stop.is_set():
+                return
             if service.keepalive_due(failed.get(service.account_id)):
+                if stop is not None and stop.is_set():
+                    return
                 failed[service.account_id] = service.state.now()
                 service.keepalive()
                 failed.pop(service.account_id, None)
+            if stop is not None and stop.is_set():
+                return
             service.monitor_reservations()
         except UberError as exc:
             log.warning("keep-alive failed: %s", exc.code)
@@ -907,37 +926,55 @@ def _keepalive_round(registry: Accounts, failed: dict[str, float]) -> None:
 
 def _keepalive_loop(registry: Accounts, stop: threading.Event) -> None:
     failed: dict[str, float] = {}
-    while True:
+    while not stop.is_set():
         try:
-            _keepalive_round(registry, failed)
+            _keepalive_round(registry, failed, stop)
         except Exception as exc:  # listing the accounts failed; try again next round
             log.error("keep-alive crashed: %s", type(exc).__name__)
         if stop.wait(min(KEEPALIVE_POLL, registry.settings.keepalive_seconds)):
             return
 
 
-def _start_keepalive(registry: Accounts) -> None:
-    threading.Thread(target=_keepalive_loop, args=(registry, threading.Event()), daemon=True, name="keepalive").start()
+def _start_keepalive(registry: Accounts) -> Callable[[], None]:
+    stop = threading.Event()
+    thread = threading.Thread(target=_keepalive_loop, args=(registry, stop), daemon=True, name="keepalive")
+    thread.start()
+
+    def stop_keepalive() -> None:
+        stop.set()
+        thread.join(timeout=5)
+        if thread.is_alive():
+            log.warning("keep-alive thread did not stop within timeout")
+
+    return stop_keepalive
 
 
 def serve_stdio(settings: Settings) -> None:
     """For a client on this computer: no token (``uber-mcp`` with no arguments); always the default account."""
     registry = Accounts.from_settings(settings)
-    _start_keepalive(registry)
-    create_server(registry).run(transport="stdio", show_banner=False)
+    stop = _start_keepalive(registry)
+    try:
+        create_server(registry).run(transport="stdio", show_banner=False)
+    finally:
+        if callable(stop):
+            stop()
 
 
 def serve_http(settings: Settings, *, host: str, port: int) -> None:
     """Streamable HTTP behind MCP_BEARER_TOKEN."""
     auth = require_bearer()
     registry = Accounts.from_settings(settings)
-    _start_keepalive(registry)
-    create_server(registry, auth=auth).run(
-        transport="streamable-http",
-        host=host,
-        port=port,
-        uvicorn_config={**UVICORN, "log_config": uvicorn_log_config()},
-        # No banner: it advertises a hosting service and asks PyPI for FastMCP updates; only Uber is contacted.
-        show_banner=False,
-        **HTTP_OPTIONS,
-    )
+    stop = _start_keepalive(registry)
+    try:
+        create_server(registry, auth=auth).run(
+            transport="streamable-http",
+            host=host,
+            port=port,
+            uvicorn_config={**UVICORN, "log_config": uvicorn_log_config()},
+            # No banner: it advertises a hosting service and asks PyPI for FastMCP updates; only Uber is contacted.
+            show_banner=False,
+            **HTTP_OPTIONS,
+        )
+    finally:
+        if callable(stop):
+            stop()

@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.12.3] - 2026-12-26
+
+### Changed
+
+- Extracted `booking_ledger.py` from `booking.py` and pure HTML state views into `connections_views.py` without changing external schemas or rollback compatibility.
+
+### Fixed
+
+- Reservation ledger records are validated on load and save while tolerating historical timezone offset drift, Reserve uses the ledger clock consistently, storage and recovery failures preserve `attempt_id`, on-demand pre-submit schema errors consume the approval, and active-connection checks run inside the action lock.
+- Connections portal handlers offload blocking I/O and the full locked mutation to worker threads so request cancellation cannot release the lifecycle lock early.
+- Confirmation-prompt helper lookups no longer clear `last_error` on success, and `serve_stdio()` / `serve_http()` cleanly stop and join the keepalive thread on exit.
+
+### Upgrade
+
+- Action required: None.
+- Rollback: Compatible with the previous version.
+
 ## [0.12.2] - 2026-12-26
 
 ### Changed

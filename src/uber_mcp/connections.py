@@ -7,7 +7,6 @@ import json
 import os
 import re
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
@@ -25,6 +24,7 @@ from starlette.routing import Mount, Route
 from .accounts import valid_id
 from .config import ConfigError
 from .connect import TEXT, ConnectFlow
+from .connections_views import render_state_body
 from .errors import UberError
 from .web_identity import identity_kwargs, legacy_footer
 
@@ -101,25 +101,30 @@ class Connections:
         self._pending_close: dict[str, list] = {}
         self._draining_accounts: set[str] = set()
 
-    def identity(self, request):
-        person = self.auth.identity(request)
+    def _resolve_identity(self, request, *, auth_person=None):
+        person = self.auth.identity(request) if auth_person is None else auth_person
         if person is None:
-            return None
+            return None, None, None
         account = (
             self.config.bindings.get(person["sub"])
             if self.config.bindings
             else person["claims"].get(self.config.account_claim)
         )
         if not valid_id(account):
-            return None
+            return None, None, None
         try:
             service = self.registry.get(account, allow_disconnected=True)
-            owner = service.session.connection.read().get("owner")
+            control = service.session.connection.read()
         except UberError:
-            return None
+            return None, None, None
+        owner = control.get("owner")
         if owner is not None and owner != {"issuer": person["issuer"], "sub": person["sub"]}:
-            return None
-        return {**person, "account": account}
+            return None, None, None
+        return {**person, "account": account}, service, control
+
+    def identity(self, request):
+        person, _, _ = self._resolve_identity(request)
+        return person
 
     def _authorize_sync(self, request, link, operation):
         person = self.auth.identity(request)
@@ -150,19 +155,17 @@ class Connections:
     async def authorize(self, request, link, operation):
         return await anyio.to_thread.run_sync(self._authorize_sync, request, link, operation)
 
-    def status(self, person):
-        service = self.registry.get(person["account"], allow_disconnected=True)
-        control = service.session.connection.read()
+    def _status_for(self, person, service, control):
         session = service.session.status()
+        rider_linked = bool(control.get("rider"))
         if control["state"] == "disconnecting":
             return {
                 "state": control["state"],
                 "revision": control["epoch"],
-                "label": "Access stopped — finish disconnecting"
-                if control["state"] == "disconnecting"
-                else "Disconnected",
+                "label": "Access stopped — finish disconnecting",
                 "account": session.get("account"),
                 "saved_at": session.get("saved_at"),
+                "rider_linked": rider_linked,
             }
         pending = (
             []
@@ -188,6 +191,7 @@ class Connections:
                 "url": link.url,
                 "layout": layout,
                 "account": session.get("account"),
+                "rider_linked": rider_linked,
             }
         if control["state"] == "disconnected":
             return {
@@ -196,6 +200,7 @@ class Connections:
                 "label": "Disconnected",
                 "account": session.get("account"),
                 "saved_at": session.get("saved_at"),
+                "rider_linked": rider_linked,
             }
         if session.get("state") == "session_invalid":
             return {
@@ -204,6 +209,7 @@ class Connections:
                 "label": "Saved session unreadable",
                 "account": session.get("account"),
                 "saved_at": session.get("saved_at"),
+                "rider_linked": rider_linked,
             }
         present = bool(session.get("generation"))
         usable = present and session.get("state") != "dead"
@@ -214,7 +220,13 @@ class Connections:
             "account": session.get("account"),
             "saved_at": session.get("saved_at"),
             "verified_at": session.get("verified_at"),
+            "rider_linked": rider_linked,
         }
+
+    def status(self, person):
+        service = self.registry.get(person["account"], allow_disconnected=True)
+        control = service.session.connection.read()
+        return self._status_for(person, service, control)
 
     def form(self, action, label, *, revision=None):
         field = ""
@@ -245,24 +257,6 @@ class Connections:
         return form
 
     @staticmethod
-    def _time_html(value: str | float | None) -> str:
-        try:
-            date = (
-                datetime.fromtimestamp(value, UTC) if isinstance(value, int | float) else datetime.fromisoformat(value)  # type: ignore[arg-type]
-            )
-            if date.tzinfo is None:
-                date = date.replace(tzinfo=UTC)
-            date = date.astimezone(UTC)
-        except (TypeError, ValueError, OverflowError, OSError):
-            return "Not recorded"
-        shown = f"{date.day} {date:%b %Y} at {date:%H:%M} UTC"
-        return f'<time datetime="{date.isoformat()}">{shown}</time>'
-
-    def _facts(self, rows: list[tuple[str, str]]) -> str:
-        items = "".join(f"<dt>{html.escape(label)}</dt><dd>{value}</dd>" for label, value in rows)
-        return f'<dl class="facts">{items}</dl>'
-
-    @staticmethod
     async def expected_revision(request):
         if request.headers.get("content-type", "").split(";")[0] != "application/x-www-form-urlencoded":
             raise ValueError("Reload the connection before changing it")
@@ -276,11 +270,20 @@ class Connections:
             raise ValueError("A connection revision is required")
         return values[0]
 
-    async def index(self, request):
-        if self.auth.identity(request) is None:
-            return self.auth.entry(request)
+    def _load_index(self, request):
+        auth_person = self.auth.identity(request)
+        if auth_person is None:
+            return None, None, None, None
         suite = self.auth.suite(request)
-        person = self.identity(request)
+        person, service, control = self._resolve_identity(request, auth_person=auth_person)
+        if person is None:
+            return auth_person, suite, None, None
+        return auth_person, suite, person, self._status_for(person, service, control)
+
+    async def index(self, request):
+        auth_person, suite, person, state = await anyio.to_thread.run_sync(self._load_index, request)
+        if auth_person is None:
+            return self.auth.entry(request)
         if person is None:  # signed in, but no Uber connection here is theirs: sending them to sign-in would loop
             body = (
                 '<section class="panel hero"><div class="card-head"><h2>Access not configured</h2>'
@@ -290,189 +293,28 @@ class Connections:
                 '<div class="actions">' + self.form("logout", "Sign out") + "</div></section>"
             )
             return HTMLResponse(self.page("Uber", body, suite=suite), status_code=403)
-        state = self.status(person)
-        control = self.registry.get(person["account"], allow_disconnected=True).session.connection.read()
-        rider_linked = bool(control.get("rider"))
-        account_name = state.get("account")
-        escaped_account = html.escape(account_name) if account_name else ""
-        disconnect_block = (
-            self.form("disconnect", "Disconnect Uber", revision=state["revision"])
-            if state["state"] not in ("disconnected", "disconnecting")
-            else ""
-        )
-        callout = (
-            '<div class="callout info"><p>Connecting Uber does not give an assistant permission to use it '
-            "or change booking limits and confirmations.</p></div>"
-        )
-        logout_row = '<div class="actions">' + self.form("logout", "Sign out") + "</div>"
-        kind = state["state"]
-        if kind == "connected":
-            hero = (
-                '<section class="panel hero"><div class="card-head"><h2>Uber account</h2>'
-                + badge("Connected", "ok")
-                + "</div>"
-                + (f"<p><b>Rider {escaped_account}</b></p>" if escaped_account else "<p><b>Connected</b></p>")
-                + '<p class="muted">Ready for rides, trip status and reservations. '
-                "Uber access is checked when used.</p>"
-                '<div class="actions">'
-                + self.form("start", "Reconnect", revision=state["revision"])
-                + "</div></section>"
-            )
-            rows = [("Uber account", f"Rider {escaped_account}" if escaped_account else "Connected")]
-            if state.get("saved_at"):
-                rows.append(("Saved", self._time_html(state["saved_at"])))
-            rows.append(
-                ("Last checked", self._time_html(state["verified_at"]) if state.get("verified_at") else "When used")
-            )
-            rows.append(("Signed in as", html.escape(person["name"])))
-            details = f"<article><h2>Connection details</h2>{self._facts(rows)}{disconnect_block}</article>"
-            body = hero + details + callout + logout_row
-        elif kind == "connecting":
-            if escaped_account:
-                lead = f"<p>Reconnecting <b>Rider {escaped_account}</b>.</p>"
-                sub = "Sign in with the same Uber account. This page updates automatically."
-            elif rider_linked:
-                lead = "<p>Sign in with the same Uber account already linked to this connection.</p>"
-                sub = "A different Uber account will be refused. This page updates automatically."
-            else:
-                lead = "<p>Sign in to the Uber account you want to link to this connection.</p>"
-                sub = "This page updates automatically while you sign in."
-            hero = (
-                '<section class="panel hero"><div class="card-head"><h2>Finish signing in to Uber</h2>'
-                + badge(state["label"], "info")
-                + f'</div>{lead}<p class="muted">{sub}</p><div class="actions">'
-                f'<a class="button" href="{html.escape(state["url"], quote=True)}">Continue sign-in</a>'
-                + self.form("start", "Start new sign-in", revision=state["revision"])
-                + "</div></section>"
-            )
-            rows = [
-                ("Uber account", f"Rider {escaped_account}" if escaped_account else "Pending sign-in"),
-                ("Signed in as", html.escape(person["name"])),
-            ]
-            details = f"<article><h2>Connection details</h2>{self._facts(rows)}{disconnect_block}</article>"
-            body = hero + details + callout + logout_row
-        elif kind == "saving":
-            hero = (
-                '<section class="panel hero"><div class="card-head"><h2>Saving your Uber connection</h2>'
-                + badge("Saving connection", "info")
-                + "</div><p>Verifying your Uber sign-in and saving the connection.</p>"
-                '<p class="muted">You can close this page while the connection is saved.</p></section>'
-            )
-            rows = [
-                ("Uber account", f"Rider {escaped_account}" if escaped_account else "Checking…"),
-                ("Signed in as", html.escape(person["name"])),
-            ]
-            details = f"<article><h2>Connection details</h2>{self._facts(rows)}{disconnect_block}</article>"
-            body = hero + details + callout + logout_row
-        elif kind == "disconnecting":
-            hero = (
-                '<section class="panel hero"><div class="card-head"><h2>Finish disconnecting Uber</h2>'
-                + badge("Access stopped", "warn")
-                + "</div><p>Access to Uber has been stopped, but cleanup did not finish.</p>"
-                '<p class="muted">Select Finish disconnecting to clear the saved session. '
-                "Rides, booking history and limits are not affected.</p>"
-                '<div class="actions">'
-                + self.form("disconnect", "Finish disconnecting", revision=state["revision"])
-                + "</div></section>"
-            )
-            body = hero + logout_row
-        elif kind == "session_invalid":
-            hero = (
-                '<section class="panel hero"><div class="card-head"><h2>Saved session unreadable</h2>'
-                + badge("Action needed", "bad")
-                + "</div><p>The saved Uber session could not be read.</p>"
-                '<p class="muted">Disconnect Uber first or ask your administrator to check the session key, '
-                "then reconnect.</p></section>"
-            )
-            details = (
-                "<article><h2>Disconnect and start over</h2>"
-                "<p>Disconnecting clears the unreadable session file without cancelling rides or changing "
-                f"booking history and limits.</p>{disconnect_block}</article>"
-            )
-            body = hero + details + logout_row
-        elif kind == "disconnected":
-            if rider_linked:
-                lead = "<p>This application can no longer use your Uber account.</p>"
-                sub = (
-                    "Your booking history and limits were kept. Reconnecting requires the same Uber account "
-                    "previously linked to this connection."
-                )
-                acct_fact = "Linked account (disconnected)"
-            else:
-                lead = "<p>This application is not connected to Uber.</p>"
-                sub = "Your booking history and limits are unchanged."
-                acct_fact = "Not connected"
-            hero = (
-                '<section class="panel hero"><div class="card-head"><h2>Uber is disconnected</h2>'
-                + badge("Disconnected", "neutral")
-                + f'</div>{lead}<p class="muted">{sub}</p><div class="actions">'
-                + self.form("start", "Connect", revision=state["revision"])
-                + "</div></section>"
-            )
-            rows = [("Uber account", acct_fact), ("Signed in as", html.escape(person["name"]))]
-            details = f"<article><h2>Connection details</h2>{self._facts(rows)}</article>"
-            body = hero + details + callout + logout_row
-        else:  # sign_in_needed
-            first_adoption = not escaped_account and not rider_linked
-            if first_adoption:
-                heading = "Connect your Uber account"
-                lead = "<p>No Uber account is connected yet.</p>"
-                sub = (
-                    "Sign in to the Uber account you want this connection to use. The first Uber account you "
-                    "sign in with becomes linked to this connection."
-                )
-            else:
-                heading = "Sign in to Uber again"
-                lead = (
-                    f"<p><b>Rider {escaped_account}</b> needs a fresh sign-in.</p>"
-                    if escaped_account
-                    else "<p>Your linked Uber account needs a fresh sign-in.</p>"
-                )
-                sub = (
-                    "Sign in with the same Uber account already linked to this connection. "
-                    "A different Uber account will be refused."
-                )
-            hero = (
-                f'<section class="panel hero"><div class="card-head"><h2>{heading}</h2>'
-                + badge("Sign-in needed", "warn")
-                + f'</div>{lead}<p class="muted">{sub}</p><div class="actions">'
-                + self.form("start", "Connect", revision=state["revision"])
-                + "</div></section>"
-            )
-            if first_adoption:
-                guide = (
-                    '<article><h2>How to connect</h2><ol class="steps">'
-                    "<li>Select <b>Connect</b> to open Uber’s sign-in window.</li>"
-                    "<li>Sign in to your own Uber account with your password or a code from Uber. "
-                    "Device passkeys are not available in the remote window.</li>"
-                    "<li>Return here when finished; the status updates on its own.</li>"
-                    f"</ol>{callout}{disconnect_block}</article>"
-                )
-                body = hero + guide + logout_row
-            else:
-                rows = [("Uber account", f"Rider {escaped_account}" if escaped_account else "Linked account")]
-                if state.get("saved_at"):
-                    rows.append(("Saved", self._time_html(state["saved_at"])))
-                if state.get("verified_at"):
-                    rows.append(("Last checked", self._time_html(state["verified_at"])))
-                rows.append(("Signed in as", html.escape(person["name"])))
-                details = f"<article><h2>Connection details</h2>{self._facts(rows)}{disconnect_block}</article>"
-                body = hero + details + callout + logout_row
+        body = render_state_body(state, person, form=self.form, badge=badge)
         return HTMLResponse(
             self.page(
                 "Uber",
                 body,
                 intro="Manage the Uber account your assistant uses for rides and reservations.",
-                refresh=kind in ("connecting", "saving"),
+                refresh=state["state"] in ("connecting", "saving"),
                 suite=suite,
             ),
         )
 
-    async def state(self, request):
-        person = self.identity(request)
-        return JSONResponse(self.status(person)) if person else Response("Sign-in required", status_code=401)
+    def _load_state(self, request):
+        person, service, control = self._resolve_identity(request)
+        if person is None:
+            return None
+        return self._status_for(person, service, control)
 
-    def recovery(self, message, *, status_code, request=None):
+    async def state(self, request):
+        payload = await anyio.to_thread.run_sync(self._load_state, request)
+        return JSONResponse(payload) if payload is not None else Response("Sign-in required", status_code=401)
+
+    def recovery(self, message, *, status_code, request=None, suite=None):
         heading, label, tone = {
             401: ("Sign-in expired", "Sign-in needed", "warn"),
             409: ("Try again", "Action needed", "warn"),
@@ -484,13 +326,22 @@ class Connections:
             f'<div class="actions"><a class="button" href="{html.escape(self.home, quote=True)}">'
             "Back to Uber connection</a></div></article>"
         )
-        suite = self.auth.suite(request) if request is not None else None
+        if suite is None and request is not None:
+            suite = self.auth.suite(request)
         return HTMLResponse(self.page("Uber", body, suite=suite), status_code=status_code)
+
+    async def _recovery(self, message, *, status_code, request=None):
+        suite = await anyio.to_thread.run_sync(self.auth.suite, request) if request is not None else None
+        return self.recovery(message, status_code=status_code, suite=suite)
 
     @staticmethod
     def _link_still_open(link) -> bool:
         with link.lock:
             return link.window_id is not None or link.closing or link.state in ("starting", "waiting", "saving")
+
+    def _cancel_and_check_open(self, link) -> bool:
+        self.flow.relay.cancel(link)
+        return self._link_still_open(link)
 
     async def start(self, request):
         return await self.mutate(request, "start")
@@ -498,76 +349,81 @@ class Connections:
     async def disconnect(self, request):
         return await self.mutate(request, "disconnect")
 
+    def _run_mutation(self, service, person, operation, expected):
+        """Run the full locked mutation on a worker thread so asyncio cancellation cannot drop the lock early."""
+        connection = service.session.connection
+        with exclusive_lock(connection.path.with_suffix(".lifecycle.lock"), timeout_seconds=0):
+            control = connection.read()
+            if control["epoch"] != expected:
+                raise ValueError("Connection changed; reload")
+            connection.bind_owner(person["issuer"], person["sub"])
+            if operation == "start":
+                account = person["account"]
+                still_open = []
+                for held in self._pending_close.get(account, ()):
+                    if self._cancel_and_check_open(held):
+                        still_open.append(held)
+                if still_open:
+                    self._pending_close[account] = still_open
+                    return (
+                        "recovery",
+                        "The previous sign-in window is still closing. "
+                        "Return to your Uber connection and wait a moment before starting a new sign-in.",
+                    )
+                self._pending_close.pop(account, None)
+                previous = self.flow.relay.links(account)
+                if any(old.state == "saving" for old in previous):
+                    return (
+                        "recovery",
+                        "A previous sign-in is still finishing. "
+                        "Return to your Uber connection and wait a moment before trying again.",
+                    )
+                self._draining_accounts.add(account)
+                try:
+                    link = self.flow.create(service, expected_revision=expected)
+                    # Cancel every replaced link unconditionally so cancel() acquires link.lock and waits for
+                    # any in-flight start() or backend teardown to complete before exposing the replacement.
+                    for old in previous:
+                        if self._cancel_and_check_open(old):
+                            still_open.append(old)
+                    if still_open:
+                        self._pending_close[account] = still_open
+                        for created in self.flow.relay.links(account):
+                            if created.url == link["url"]:
+                                created.closed = True
+                        return (
+                            "recovery",
+                            "The previous sign-in window is still closing. "
+                            "Return to your Uber connection and wait a moment before starting a new sign-in.",
+                        )
+                finally:
+                    self._draining_accounts.discard(account)
+                return ("redirect", link["url"])
+            connection.disconnect(service.session)
+            for link in self.flow.relay.links(person["account"]):
+                self.flow.relay.cancel(link)
+            return ("done", None)
+
     async def mutate(self, request, operation):
-        person = self.identity(request)
+        person = await anyio.to_thread.run_sync(self.identity, request)
         if person is None:
-            return self.recovery(
+            return await self._recovery(
                 "Your Connections sign-in expired. Return to Uber connection to sign in again.",
                 status_code=401,
                 request=request,
             )
         if not self.auth.origin_ok(request):
             return Response("Request refused", status_code=403)
-        service = self.registry.get(person["account"], allow_disconnected=True)
-        connection = service.session.connection
+        service = await anyio.to_thread.run_sync(lambda: self.registry.get(person["account"], allow_disconnected=True))
         try:
             expected = await self.expected_revision(request)
-            with exclusive_lock(connection.path.with_suffix(".lifecycle.lock"), timeout_seconds=0):
-                if connection.read()["epoch"] != expected:
-                    raise ValueError("Connection changed; reload")
-                connection.bind_owner(person["issuer"], person["sub"])
-                if operation == "start":
-                    account = person["account"]
-                    still_open = []
-                    for held in self._pending_close.get(account, ()):
-                        await anyio.to_thread.run_sync(lambda target=held: self.flow.relay.cancel(target))
-                        if self._link_still_open(held):
-                            still_open.append(held)
-                    if still_open:
-                        self._pending_close[account] = still_open
-                        return self.recovery(
-                            "The previous sign-in window is still closing. "
-                            "Return to your Uber connection and wait a moment before starting a new sign-in.",
-                            status_code=409,
-                            request=request,
-                        )
-                    self._pending_close.pop(account, None)
-                    previous = self.flow.relay.links(account)
-                    if any(old.state == "saving" for old in previous):
-                        return self.recovery(
-                            "A previous sign-in is still finishing. "
-                            "Return to your Uber connection and wait a moment before trying again.",
-                            status_code=409,
-                            request=request,
-                        )
-                    self._draining_accounts.add(account)
-                    try:
-                        link = self.flow.create(service, expected_revision=expected)
-                        # Cancel every replaced link unconditionally so cancel() acquires link.lock and waits for
-                        # any in-flight start() or backend teardown to complete before exposing the replacement.
-                        for old in previous:
-                            await anyio.to_thread.run_sync(lambda held=old: self.flow.relay.cancel(held))
-                            if self._link_still_open(old):
-                                still_open.append(old)
-                        if still_open:
-                            self._pending_close[account] = still_open
-                            for created in self.flow.relay.links(account):
-                                if created.url == link["url"]:
-                                    created.closed = True
-                            return self.recovery(
-                                "The previous sign-in window is still closing. "
-                                "Return to your Uber connection and wait a moment before starting a new sign-in.",
-                                status_code=409,
-                                request=request,
-                            )
-                    finally:
-                        self._draining_accounts.discard(account)
-                    return RedirectResponse(link["url"], status_code=303)
-                await anyio.to_thread.run_sync(lambda: connection.disconnect(service.session))
-                for link in self.flow.relay.links(person["account"]):
-                    await anyio.to_thread.run_sync(lambda held=link: self.flow.relay.cancel(held))
+            outcome, payload = await anyio.to_thread.run_sync(self._run_mutation, service, person, operation, expected)
+            if outcome == "recovery":
+                return await self._recovery(payload, status_code=409, request=request)
+            if outcome == "redirect":
+                return RedirectResponse(payload, status_code=303)
         except (ValueError, PrivateStateBusyError):
-            return self.recovery(
+            return await self._recovery(
                 "This connection changed, or another action is still running. "
                 "Return to your Uber connection and check its status before trying again.",
                 status_code=409,
@@ -575,19 +431,19 @@ class Connections:
             )
         except UberError as exc:
             if exc.code == "connect_limited":
-                return self.recovery(
+                return await self._recovery(
                     "Too many sign-in attempts were started recently. Wait a few minutes before trying again.",
                     status_code=429,
                     request=request,
                 )
-            return self.recovery(
+            return await self._recovery(
                 "We could not finish this change. "
                 "Return to your Uber connection and check its status before trying again.",
                 status_code=409 if operation == "start" else 503,
                 request=request,
             )
         except OSError:
-            return self.recovery(
+            return await self._recovery(
                 "We could not finish this change. "
                 "Return to your Uber connection and check its status before trying again.",
                 status_code=503,
@@ -622,7 +478,11 @@ class Connections:
 
         async def protected(scope, receive, send):
             request = HTTPConnection(scope)
-            if scope["type"] == "http" and scope.get("method") == "GET" and portal.auth.identity(request) is None:
+            if (
+                scope["type"] == "http"
+                and scope.get("method") == "GET"
+                and await anyio.to_thread.run_sync(portal.auth.identity, request) is None
+            ):
                 path = scope.get("path", "")
                 link_id = path.rsplit("/", 1)[-1]
                 if re.fullmatch(r"[A-Za-z0-9_-]{32,64}", link_id):
