@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.13.1] - 2026-12-26
+
+### Changed
+
+- Link to the hosted sign-in library and explain how the server checks the rider before saving a session.
+
+### Upgrade
+
+- Action required: none.
+- Rollback: compatible with v0.13.0. No runtime changes.
+
 ## [0.13.0] - 2026-12-26
 
 ### Added

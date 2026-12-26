@@ -146,6 +146,11 @@ For remote clients, [self-host over HTTPS](https://github.com/benjamin-di/uber-m
 The HTTP endpoint requires a bearer token. Clients that require OAuth, including ChatGPT’s
 OAuth connector flow, need a compatible gateway. The local commands above do not create a hosted connector.
 
+With [hosted sign-in](https://github.com/benjamin-di/uber-mcp-server/blob/main/docs/reference.md#signing-in-with-a-link),
+the rider opens Uber’s sign-in page through [signin-window](https://github.com/benjamin-di/signin-window)
+in a browser on the server. Uber MCP verifies the session before saving it. On reconnect,
+it also checks that the rider matches the account already linked.
+
 ## Troubleshooting
 
 - **Status says `unverified`?** `uvx uber-mcp status` checks the local file offline. A saved session
