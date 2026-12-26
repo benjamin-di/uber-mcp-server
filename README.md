@@ -2,27 +2,23 @@
 
 <!-- mcp-name: io.github.benjamin-di/uber-mcp -->
 
-Compare live Uber fares and pickup times, check on your driver, or pull up an itemized receipt
-from your AI assistant. You can also request a ride or schedule one with Uber Reserve.
+Ask your AI assistant to compare live Uber fares, track a ride or explain a receipt.
+The quick start runs **read-only**. Booking rides now or with Uber Reserve is optional.
 
-Runs locally with [MCP](https://modelcontextprotocol.io) clients including Claude Code and Codex.
-Sign in through your browser with your Uber rider account. No Uber developer API key required.
+Works locally with [MCP](https://modelcontextprotocol.io) clients including Claude Code, Codex,
+Claude Desktop and Cursor. Sign in with your Uber rider account. No developer API key required.
 
 [Quick start](#quick-start) · [Booking safety](#booking-safety) · [Self-hosting](#running-it-as-a-server) · [Tool reference](https://github.com/benjamin-di/uber-mcp-server/blob/main/docs/reference.md#tools) · [PyPI](https://pypi.org/project/uber-mcp/)
 
-> **You** Is it worth paying extra for UberX? I need to get to the airport by 8.
+> **You** How much extra would it cost to stop at home on the way to the airport?
 >
-> **Assistant** The taxi saves you $5. Both rides are estimated to arrive at 7:42 am.
+> **Assistant** An extra **$10**. UberX is $50 direct or $60 with the stop.
+
+> **You** Why was my last ride $50 when the fare was $42?
 >
-> | Ride | Upfront fare | Pickup | Arrival |
-> | --- | ---: | ---: | ---: |
-> | Taxi | $45 | 4 min | 7:42 am |
-> | UberX | $50 | 4 min | 7:42 am |
+> **Assistant** Your receipt shows $42 for the ride and $8 in bridge and tunnel tolls.
 
-*Illustrative conversation with invented data.*
-
-**New bookings are off by default.** You can compare fares without setting spending limits.
-Cancelling existing rides and reservations is still possible and may incur fees.
+*Both examples use invented trips and prices from the test suite.*
 
 Unofficial project, unaffiliated with Uber. It uses Uber’s rider website, which can change or
 block access. Use your own account for your own rides. Uber’s terms apply, and automated use
@@ -45,18 +41,20 @@ and the saved session path in your terminal. [Using Chromium instead?](https://g
 
 ### 2. Connect your assistant
 
-Choose one client. It starts the server for you over stdio.
+Choose one client. It starts the server for you over stdio. With `--read-only`, the server
+can show fares, receipts and ride details. It cannot request, reserve or cancel rides,
+even if you already have spending limits set.
 
 **Claude Code** — run in the project where you want to use Uber.
 
 ```sh
-claude mcp add uber -- uvx uber-mcp
+claude mcp add uber -- uvx uber-mcp --read-only
 ```
 
 **Codex CLI** — this adds the server to your user configuration as `uber-rides`.
 
 ```sh
-codex mcp add uber-rides -- uvx uber-mcp
+codex mcp add uber-rides -- uvx uber-mcp --read-only
 ```
 
 **Claude Desktop or Cursor** — merge the `uber` entry into your MCP configuration.
@@ -67,7 +65,7 @@ In Claude Desktop, open Settings → Developer → Edit Config. For Cursor, use 
   "mcpServers": {
     "uber": {
       "command": "uvx",
-      "args": ["uber-mcp"]
+      "args": ["uber-mcp", "--read-only"]
     }
   }
 }
@@ -76,12 +74,13 @@ In Claude Desktop, open Settings → Developer → Edit Config. For Cursor, use 
 ### 3. Try a fare comparison
 
 Restart the client or open a new session. Replace the brackets with places near you.
-Getting a fare back confirms that the server can use your saved sign-in.
 
 > Compare rides from [pickup] to [destination]. Show pickup times, estimated arrival and price.
 > Flag metered fares. Don’t book anything.
 
-Check the matched addresses. For an airport with multiple terminals, name your terminal.
+A fare confirms that Uber accepted your sign-in. Check the matched addresses and name
+your terminal for airport trips. To verify read-only mode, ask your assistant to call
+`uber_status` and check for `"read_only": true` under `booking`.
 
 ## What else can I ask?
 
@@ -100,9 +99,13 @@ scheduled airport drop-offs where available. For scheduled airport pickups, use 
 
 ## Booking safety
 
-**Requesting a ride sends a real car and can spend your money.** To enable new bookings,
-set both a per-ride limit and a rolling 24-hour limit in the same currency. For example,
-replace the `uber` object in the JSON above with this one. Adjust the example limits first.
+**Keep `--read-only` unless you want your assistant to act on rides.** Without this flag,
+cancellations are available and may incur fees, even when new bookings are disabled.
+Existing setups keep their current behavior.
+
+To enable new bookings, remove `--read-only` and set both a per-ride limit and a rolling
+24-hour limit in the same currency. A confirmed request can send a real car and spend
+your money. For JSON clients, replace the `uber` object above after adjusting these limits.
 
 ```json
 {
@@ -147,10 +150,11 @@ OAuth connector flow, need a compatible gateway. The local commands above do not
 
 - **Status says `unverified`?** `uvx uber-mcp status` checks the local file offline. A saved session
   can show `"signed_in": false` and a `saved_at` time. Try the fare comparison to verify it with Uber.
-- **Signed out?** Repeat [Sign in](#1-sign-in). If a tool suggests `uber-mcp login`, use the full
-  `uvx` command above to include browser support.
+- **Signed out?** Repeat [Sign in](#1-sign-in) with the full command to include browser support.
+- **Unknown `--read-only` flag?** This requires version 0.13.0 or later. Try
+  `uvx --refresh uber-mcp --version` and check any version pinned in your client.
 - **Client can’t find uvx?** Set `command` to the full path from `command -v uvx` or `where.exe uvx` on Windows.
-- **Server already exists?** Update its [existing configuration](https://github.com/benjamin-di/uber-mcp-server/blob/main/docs/reference.md#enable-booking).
+- **Server already exists?** Add `--read-only` to its [startup arguments](https://github.com/benjamin-di/uber-mcp-server/blob/main/docs/reference.md#read-only-mode) and restart the client.
 - [Error codes and recovery](https://github.com/benjamin-di/uber-mcp-server/blob/main/docs/reference.md#troubleshooting)
 
 ## Documentation

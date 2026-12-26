@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.13.0] - 2026-12-26
+
+### Added
+
+- Start with `uvx uber-mcp --read-only` or `uber-mcp --read-only serve` for HTTP to compare fares, track rides and read receipts without allowing ride requests, reservations or cancellations on any account. Check `booking.read_only` in `uber_status`.
+- Try the read-only quick start with examples comparing a stop and explaining a receipt.
+
+### Fixed
+
+- Local sign-in instructions include the browser dependency. A missing dependency now points to the complete login command.
+- Account administration now distinguishes missing fare caps from read-only mode. Without the flag, cancellations remain possible even without caps.
+
+### Upgrade
+
+- Action required: none.
+- Rollback: compatible with the previous version for existing configurations and stored data. Older versions reject `--read-only`. Keep read-only instances stopped until a supporting version is available. Removing the flag permits cancellations and restores normal booking rules.
+
 ## [0.12.3] - 2026-12-26
 
 ### Changed

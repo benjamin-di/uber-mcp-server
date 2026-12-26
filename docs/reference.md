@@ -12,6 +12,9 @@ with the same version in your client.
 
 ## Tools
 
+The [quick start](../README.md#quick-start) uses [read-only mode](#read-only-mode), which
+omits the four request, reserve and cancellation tools from this list.
+
 | Tool | What it does |
 |---|---|
 | `uber_places(query, near)` | No query: your saved places (Home and any you named, with their labels). With a query: Uber's place search around `near` (`lat,lng` or a saved place's label), else around Uber's guess of your position. Each place has an `id` (a Google place id), a name, an address and, for airports, the terminals per airline. |
@@ -114,7 +117,7 @@ server dispatches the car: Uber holds the reservation even if this server is off
 `uber_reservation(id)` to read its authoritative status. Reservation acceptance and driver assignment are separate:
 a reservation does not guarantee a driver. To cancel, use `uber_cancel_reservation(id)` to preview the current fee,
 then the same ID and `confirm` token after approval. Unknown fees stop cancellation; changed fees or terms require
-another preview. Cancellation works while booking is frozen. Freezing does not cancel existing reservations.
+another preview. Outside read-only mode, cancellation works while booking is frozen. Freezing does not cancel existing reservations.
 
 Booking uses the existing caps: the rolling 24-hour cap counts authorizations when they are made, including future
 reservations, rather than the day the journey takes place. Cancelled bookings still count. An uncertain submission
@@ -156,6 +159,25 @@ hold on the operator's explicit attestation; absence from a single list response
 exactly-once guarantee is claimed: the rider web flow exposes no verified client idempotency key. A corrupt ledger
 stops booking and needs operator recovery rather than silently resetting its financial history.
 
+## Read-only mode
+
+Start with `uvx uber-mcp --read-only` locally or `uber-mcp --read-only serve` for HTTP.
+Use version 0.13.0 or later. The flag goes **before** the subcommand. For a container,
+use `--read-only serve --host 0.0.0.0 --port 8000` as the image command. Docker’s own
+`--read-only` option controls filesystem access and does not restrict ride actions.
+
+The server exposes nine tools. It rejects calls to `uber_request_ride`, `uber_reserve_ride`,
+`uber_cancel_ride` and `uber_cancel_reservation`, including confirmations of earlier previews.
+Use the Uber app to manage existing rides. In your client, check that `uber_status` reports
+`booking.read_only` as true. Running the separate CLI `status` command only reflects
+the settings passed to that command.
+
+The restriction covers all accounts on this server process, including accounts with caps.
+It leaves sign-in, session renewal, reservation monitoring and local records intact.
+It does not restrict other processes or prevent a client from seeing sensitive ride data.
+Switching modes preserves caps, freezes, holds and unexpired previews. Restart every server
+instance after changing the flag. Older versions reject the flag at startup.
+
 ## Enable booking
 
 These examples opt into a client approval prompt. Choose limits in your account’s currency.
@@ -172,7 +194,8 @@ claude mcp add uber -e UBER_MAX_FARE="USD 80" -e UBER_MAX_FARE_24H="USD 200" -e 
 ```
 
 **Codex CLI.** In `~/.codex/config.toml`, keep the existing `[mcp_servers.uber-rides]` command
-and arguments. Add or update the following table once.
+and remove `"--read-only"` from its arguments, leaving `args = ["uber-mcp"]`.
+Add or update the following table once.
 
 ```toml
 [mcp_servers.uber-rides.env]
@@ -181,10 +204,10 @@ UBER_MAX_FARE_24H = "USD 200"
 UBER_PERSON_CONFIRMS = "1"
 ```
 
-**JSON clients.** Merge the [environment settings](../README.md#booking-safety) into the existing
+**JSON clients.** Remove `"--read-only"` from `args` and merge the [environment settings](../README.md#booking-safety) into the existing
 `uber` entry. Restart the client after changes and check `uber_status`. Remove both fare limits
 to disable new bookings. This leaves cancellation available. Keep the human prompt enabled
-if you want to require it for cancellations.
+if you want to require it for cancellations. Restore `--read-only` to block cancellations too.
 
 ## Booking safety
 
@@ -222,7 +245,7 @@ by `tests/test_safety.py` and `tests/test_booking.py`:
   (`unsettled_request`) instead of "no ride". Then the check for an active ride decides. An unanswered request keeps
   counting towards the 24-hour cap. A later ride can be reserved meanwhile.
 - **Freeze.** `uber-mcp admin freeze [REASON]` stops all booking at once and drops every pending preview;
-  `uber-mcp admin unfreeze` resumes within the caps. Cancelling still works while frozen.
+  `uber-mcp admin unfreeze` resumes within the caps. Cancelling still works while frozen unless the server is read-only.
 - **Audit log.** Every confirm, booked or not (refused with the reason, started, failed, refused by Uber, succeeded;
   cancels too), is appended to `audit.jsonl` with the product, the price and the trip id, never the places.
   `uber-mcp admin audit [-n N]` shows the latest.
@@ -489,6 +512,7 @@ The login service (`ghcr.io/benjamin-di/uber-mcp-login-browser`, `python -m uber
 | `no_rides` | Uber offers no rides for this trip right now; try later or from another pickup. |
 | `option_not_found` | That option is not offered now, or it is reserve-only; pick one from `uber_ride_options`. |
 | `payment_not_found` | No payment method matches; `uber_account` lists them. |
+| `read_only` | Use the Uber app to request, reserve or cancel a ride. |
 | `booking_disabled` | Booking is off: set both `UBER_MAX_FARE` and `UBER_MAX_FARE_24H`, or `uber-mcp admin unfreeze`. |
 | `over_cap` | The price is above the per-ride cap or the 24-hour total, or in another currency than the caps (`reason`). Nothing was booked. |
 | `price_rose` | The price went up and Uber no longer honours the approved one; nothing was booked. The answer holds a fresh preview for the person to approve. |

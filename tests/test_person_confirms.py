@@ -242,3 +242,50 @@ def test_two_places_with_one_address_are_told_apart(strict, fake):
         strict.places._lookups.clear()
         texts.append(strict.booking.approval_text("rq", strict.request_ride(*ARGS, None)["confirm_token"]))
     assert "10.21, 20.2" in texts[0] and "10.22, 20.2" in texts[1]
+
+
+def test_read_only_rejects_even_direct_calls(connect, booking_service, fake):
+    from dataclasses import replace
+
+    from uber_mcp.server import UberService
+
+    svc = UberService(replace(booking_service.settings, read_only=True), transport=booking_service.uber.transport)
+    actions = {
+        "uber_request_ride": RIDE,
+        "uber_reserve_ride": {},
+        "uber_cancel_ride": {},
+        "uber_cancel_reservation": {"id": RESERVATION},
+    }
+
+    async def go():
+        async with connect(svc) as client:
+            tools = await client.list_tools()
+            assert {t.name for t in tools} == {
+                "uber_places",
+                "uber_ride_options",
+                "uber_ride_status",
+                "uber_reservation",
+                "uber_trips",
+                "uber_trip",
+                "uber_account",
+                "uber_status",
+                "uber_connect",
+            }
+            instructions = client.instructions
+            assert "read-only" in instructions.lower()
+            for name, args in actions.items():
+                assert name not in instructions and all(name not in (t.description or "") for t in tools)
+                for extra in ({}, {"confirm": "a" * 32}):
+                    result = await client.call_tool(name, {**args, **extra}, raise_on_error=False)
+                    assert result.is_error and "unknown tool" in result.content[0].text.lower()
+            assert not fake.ops()
+            for name, args in [
+                ("uber_status", {}),
+                ("uber_account", {}),
+                ("uber_ride_options", {"pickup": ARGS[0], "dropoff": ARGS[1]}),
+            ]:
+                result = await client.call_tool(name, args)
+                caps = json.loads(result.content[0].text)["booking"]
+                assert caps["read_only"] is True and caps["enabled"] is False
+
+    asyncio.run(go())

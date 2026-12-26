@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextvars
+import dataclasses
 import json
 import shutil
 import sys
@@ -28,6 +29,7 @@ import time
 import urllib.request
 
 from .config import ConfigError, Settings
+from .errors import LOGIN_COMMAND
 from .identity import build_identity, log_fields
 
 _SAVE_CONTEXT: contextvars.ContextVar[tuple[Settings, str, str | None, str | None] | None] = contextvars.ContextVar(
@@ -66,6 +68,9 @@ def _main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     parser = _ArgumentParser(prog="uber-mcp", description="Unofficial MCP server for Uber rides.")
     parser.add_argument("--version", action="version", version=f"uber-mcp {build_identity().version}")
+    parser.add_argument(
+        "--read-only", action="store_true", help="disable ride requests, reservations and cancellations"
+    )
     commands = parser.add_subparsers(dest="command")
     serve = commands.add_parser("serve", help="serve over streamable HTTP (needs MCP_BEARER_TOKEN)")
     serve.add_argument("--host", default="127.0.0.1", help="address to listen on (default 127.0.0.1)")
@@ -114,8 +119,8 @@ def _main(argv: list[str] | None = None) -> int:
     account = admin_commands.add_parser("account", help="more accounts on one server")
     account_commands = account.add_subparsers(dest="account_command", required=True)
     account_commands.add_parser("list", help="every account, signed in or not, with its caps")
-    account_add = account_commands.add_parser("add", help="add an account (read-only until it has caps)")
-    account_caps = account_commands.add_parser("caps", help="set an account's caps (none: read-only)")
+    account_add = account_commands.add_parser("add", help="add an account (new bookings off until it has caps)")
+    account_caps = account_commands.add_parser("caps", help="set an account's caps (none: no new bookings)")
     for sub in (account_add, account_caps):
         sub.add_argument("id")
         sub.add_argument("--max-fare", help="the most one ride may cost, e.g. 'USD 80'")
@@ -129,6 +134,8 @@ def _main(argv: list[str] | None = None) -> int:
         return _health(options.url)
     try:
         settings = Settings.from_env()
+        if options.read_only:
+            settings = dataclasses.replace(settings, read_only=True)
     except ConfigError as exc:
         _diagnostic(f"uber-mcp: {exc}")
         return 2
@@ -218,18 +225,22 @@ def _save(
 
 
 def _login(settings: Settings, browser: str) -> int:
+    from uber_login.window import NotProven, WindowClosed, sign_in
+
     try:
-        from uber_login.window import NotProven, WindowClosed, sign_in
-    except ImportError:
+        import patchright.async_api  # noqa: F401 - check the optional dependency before creating a profile
+    except ModuleNotFoundError as exc:
+        if exc.name not in {"patchright", "patchright.async_api"}:
+            raise
         _diagnostic(
-            "uber-mcp: signing in needs the browser extra. Run it as\n"
-            '  uvx --from "uber-mcp[login]" uber-mcp login\n'
+            f"uber-mcp: signing in needs browser support. Run\n  {LOGIN_COMMAND}\n"
             'or install it with: pip install "uber-mcp[login]"'
         )
         return 2
+
     profile = settings.state_dir / "browser"
     profile.mkdir(parents=True, exist_ok=True, mode=0o700)
-    print("A browser window opens on Uber's sign-in page. Sign in as usual; it closes once you are signed in.")
+    print("Sign in on Uber’s page when the browser opens. The window closes once you are signed in.")
     try:
         result = asyncio.run(sign_in(profile=str(profile), channel="chrome" if browser == "chrome" else None))
     except WindowClosed:
@@ -301,10 +312,8 @@ def _admin(settings: Settings, options: argparse.Namespace) -> int:
                 if account is None:
                     return 2
                 folder = account.state_dir
-                booking_enabled = account.booking_enabled
             elif account_id == settings.default_account:
                 folder = settings.state_dir
-                booking_enabled = settings.booking_enabled
             else:
                 try:
                     folder = accounts.account_dir(settings, account_id)
@@ -312,20 +321,15 @@ def _admin(settings: Settings, options: argparse.Namespace) -> int:
                     _diagnostic(f"uber-mcp: {account_id}: {exc}")
                     failed = True
                     continue
-                try:
-                    booking_enabled = accounts.settings_for(settings, account_id).booking_enabled
-                except Exception:
-                    booking_enabled = False
             try:
                 ledger = Ledger(folder)
                 if options.admin == "freeze":
                     dropped = ledger.freeze(" ".join(options.reason) or "frozen by the operator")
                     print(f"{account_id}: booking is frozen; {dropped} pending preview(s) dropped. "
-                          "`uber-mcp admin unfreeze` resumes.")  # fmt: skip
+                          "`uber-mcp admin unfreeze` lifts the freeze.")  # fmt: skip
                 else:
                     ledger.freeze(None)
-                    print(f"{account_id}: booking is allowed again, within the caps." if booking_enabled else
-                          f"{account_id}: unfrozen, but booking stays off: it has no caps.")  # fmt: skip
+                    print(f"{account_id}: freeze lifted. Check uber_status on the server for booking availability.")
             except Exception as exc:
                 _diagnostic(f"uber-mcp: {account_id}: {options.admin} failed ({type(exc).__name__}).")
                 failed = True
@@ -411,21 +415,21 @@ def _admin_account(settings: Settings, options: argparse.Namespace) -> int:
                     continue
                 session = Session(account.session_path, account.session_key).status()
                 caps = (f"{account.max_fare.display()} a ride, {account.max_fare_24h.display()} a day"
-                        if account.max_fare and account.max_fare_24h else "none (read-only)")  # fmt: skip
+                        if account.max_fare and account.max_fare_24h else "none (new bookings off)")  # fmt: skip
                 default = " (default)" if account_id == settings.default_account else ""
                 # A saved session is "unverified" in a fresh process until a read proves it ("live").
                 print(f"{account_id}{default}: session={session.get('state')} caps: {caps}")
             return 0
         if options.account_command == "add":
             accounts.add(settings, options.id, options.max_fare, options.max_fare_24h)
-            read_only = "" if options.max_fare else " It is read-only until it has caps (`admin account caps`)."
-            print(f"Added account {options.id}.{read_only} Sign it in with `uber-mcp admin login --account "
+            notice = "" if options.max_fare else " New bookings are off until it has caps (`admin account caps`)."
+            print(f"Added account {options.id}.{notice} Sign it in with `uber-mcp admin login --account "
                   f"{options.id}`.")  # fmt: skip
             return 0
         if options.account_command == "caps":
             caps = accounts.set_caps(settings, options.id, options.max_fare, options.max_fare_24h)
             print(f"{options.id}: caps {caps['max_fare']} a ride, {caps['max_fare_24h']} a day; the server applies "
-                  "them on its next call." if caps else f"{options.id}: no caps; it is read-only now.")  # fmt: skip
+                  "them on its next call." if caps else f"{options.id}: no caps; new bookings are off.")  # fmt: skip
             return 0
         if not options.yes:
             _diagnostic(f"uber-mcp: this deletes account {options.id}'s session, ledger and audit log; add --yes.")

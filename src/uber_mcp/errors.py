@@ -10,6 +10,12 @@ from __future__ import annotations
 import re
 from typing import Any
 
+LOGIN_COMMAND = 'uvx --from "uber-mcp[login]" uber-mcp login'
+LOGIN_HELP = (
+    f"For a local server, ask the person to run `{LOGIN_COMMAND}` on the same computer and user account. "
+    "For a hosted server, call uber_connect and share the My connections link, or ask the operator for help."
+)
+
 NEXT_STEP: dict[str, str] = {
     "connection_disconnected": (
         "This Uber connection is disconnected. The account owner must open My connections and explicitly reconnect."
@@ -18,17 +24,8 @@ NEXT_STEP: dict[str, str] = {
         "The account connection controls cannot be read safely. Access is stopped; ask the operator to recover them."
     ),
     "invalid_argument": ("Fix the arguments and call again."),
-    "not_signed_in": (
-        "No Uber account is signed in yet. Call uber_connect: on a server that offers it, it "
-        "gives the authenticated My connections link where the owner signs in to Uber themselves; give them the "
-        "link. Otherwise ask the person to run `uber-mcp login` on the computer this server "
-        'runs on, or the operator to start a sign-in (README "Signing in").'
-    ),
-    "session_expired": (
-        "Uber ended the sign-in. Call uber_connect for the authenticated My connections link and give it to "
-        "the person (or, where it is not offered, ask them to run `uber-mcp login` or the "
-        "operator to sign them in). Do not retry until uber_status shows signed_in true."
-    ),
+    "not_signed_in": "No Uber account is signed in yet. " + LOGIN_HELP,
+    "session_expired": "Uber ended the sign-in. " + LOGIN_HELP,
     "session_invalid": (
         "The saved Uber session cannot be read (damaged, or saved under another key). Ask the "
         "person to sign in again; tell the operator if it repeats."
@@ -51,6 +48,7 @@ NEXT_STEP: dict[str, str] = {
         "use one of its options' ids or names."
     ),
     "payment_not_found": ("No payment method on the account matches. uber_account lists them; pass one's id or name."),
+    "read_only": "This server is read-only. Use the Uber app to request, reserve or cancel rides.",
     "booking_disabled": (
         "Booking is off on this server (no fare caps are configured, or the operator froze "
         "it). Nothing was booked. The person can book in the Uber app."
@@ -105,9 +103,8 @@ NEXT_STEP: dict[str, str] = {
         "then."
     ),
     "connect_unavailable": (
-        "This server does not offer sign-in links. Ask the person to run `uber-mcp login` on "
-        'the computer this server runs on, or the operator to sign them in (README "Signing '
-        'in").'
+        f"This server does not offer sign-in links. For a local server, run `{LOGIN_COMMAND}` as the same user "
+        "on the same computer. For a hosted server, ask the operator to start sign-in."
     ),
     "connect_limited": (
         "Too many sign-in links were made for this account in the last hour. Give the person "
@@ -192,6 +189,7 @@ DECISION_CODES = frozenset(
         "person_declined",
         "person_unreachable",
         "no_active_trip",
+        "read_only",
         "booking_disabled",
         "no_rides",
         "reservation_unavailable",

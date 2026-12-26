@@ -7,7 +7,7 @@ inputs are the same; the price is not above the one the person approved (a fresh
 approved quote itself while Uber still honours it; for a metered taxi, the range's high end); no other request was
 sent moments ago that Uber's status may not show yet; and the ride stays within the per-ride cap and the 24-hour
 total. Every attempt is appended to ``audit.jsonl``. Cancelling previews too (with Uber's cancellation fee) and works
-even when booking is frozen.
+even when booking is frozen. Read-only mode blocks all four actions before preview or confirmation.
 """
 
 from __future__ import annotations
@@ -116,6 +116,10 @@ class Booking:
 
     # -- shared checks ----------------------------------------------------------------------------------------
 
+    def _require_actions(self) -> None:
+        if self.settings.read_only:
+            raise UberError("read_only")
+
     def approval_text(self, kind: str, confirm: str, binding: dict[str, Any] | None = None) -> str | None:
         """What the person is asked to approve, from the stored preview itself and never from the caller's words.
         None when this confirm cannot act (unknown, used, or for something else): there is nothing to approve."""
@@ -203,8 +207,9 @@ class Booking:
 
     def caps(self, *, brief: bool = False) -> dict[str, Any]:
         """The caps and what they hold. ``brief`` (beside prices) leaves out the reservation log and what is empty."""
-        if not self.settings.booking_enabled or not self.settings.max_fare or not self.settings.max_fare_24h:
-            return {"enabled": False}
+        mode = {"read_only": True} if self.settings.read_only else {}
+        if not self.settings.max_fare or not self.settings.max_fare_24h:
+            return {"enabled": False, **mode}
         cur = self.settings.max_fare.currency
         attempts = self.ledger.attempts()
         unresolved = [
@@ -213,7 +218,8 @@ class Booking:
             if a.get("status") in {"submitting", "unknown"}
         ]
         out = {
-            "enabled": not self.ledger.frozen() and not unresolved,
+            **mode,
+            "enabled": self.settings.booking_enabled and not self.ledger.frozen() and not unresolved,
             "unresolved_reservations": unresolved,
             "held_actions": self.ledger.held_actions(),
             "reservations": [
@@ -366,6 +372,7 @@ class Booking:
         confirm: str | None,
         stops: list[str] | None = None,
     ) -> dict[str, Any]:
+        self._require_actions()
         with self.ledger.action():
             self.uber.session.connection.require_active()
             try:
@@ -621,6 +628,7 @@ class Booking:
     # -- cancel -----------------------------------------------------------------------------------------------
 
     def cancel(self, confirm: str | None) -> dict[str, Any]:
+        self._require_actions()
         with self.ledger.action():
             self.uber.session.connection.require_active()
             if confirm is not None:
@@ -695,6 +703,7 @@ class Booking:
         return UberError("booking_state_invalid")
 
     def reserve(self, pickup, dropoff, option, pickup_at, timezone, payment, confirm) -> dict:
+        self._require_actions()
         try:
             return self._reserve(pickup, dropoff, option, pickup_at, timezone, payment, confirm)
         except UberError as exc:
@@ -978,6 +987,7 @@ class Booking:
                 raise UberError("reservation_conflict")
 
     def cancel_reservation(self, value: str, confirm: str | None) -> dict:
+        self._require_actions()
         try:
             return self._cancel_reservation(value, confirm)
         except UberError as exc:

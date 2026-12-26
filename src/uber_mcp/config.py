@@ -57,6 +57,7 @@ class Settings:
     default_account: str = "default"  # the id of the account kept right in state_dir
     trusted_account_header: str | None = None  # set by the operator's authenticating proxy (accounts)
     public_url: str | None = None  # where people reach this server; enables uber_connect's sign-in links (connect)
+    read_only: bool = False  # process-wide, including accounts with their own caps
 
     def __post_init__(self) -> None:
         if (self.max_fare is None) != (self.max_fare_24h is None):
@@ -77,7 +78,7 @@ class Settings:
 
     @property
     def booking_enabled(self) -> bool:
-        return self.max_fare is not None and self.max_fare_24h is not None
+        return not self.read_only and self.max_fare is not None and self.max_fare_24h is not None
 
     @property
     def session_path(self) -> Path:

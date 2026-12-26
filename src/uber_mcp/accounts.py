@@ -162,7 +162,7 @@ def rider_in_use_elsewhere(settings: Settings, account_id: str, uuid: str) -> bo
 
 
 def add(settings: Settings, account_id: str, max_fare: str | None = None, max_fare_24h: str | None = None) -> Path:
-    """Create an account (no caps: read-only unless both are given). Refuses an existing one."""
+    """Create an account (new bookings require both caps). Refuses an existing one."""
     folder = account_dir(settings, check_id(account_id))
     caps = _caps_record(max_fare, max_fare_24h)
     with locked(settings.state_dir / ".connections-adoption.lock"):
@@ -179,7 +179,7 @@ def add(settings: Settings, account_id: str, max_fare: str | None = None, max_fa
 
 
 def set_caps(settings: Settings, account_id: str, max_fare: str | None, max_fare_24h: str | None) -> dict[str, str]:
-    """Replace an account's caps; none at all makes it read-only. The server applies them on its next call."""
+    """Replace an account's caps; removing both disables new bookings. The server applies them on its next call."""
     folder = account_dir(settings, check_id(account_id))
     caps = _caps_record(max_fare, max_fare_24h)
     with locked(settings.state_dir / ".connections-adoption.lock"):

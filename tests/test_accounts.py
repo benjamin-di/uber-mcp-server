@@ -249,12 +249,12 @@ def _run(tmp_path, monkeypatch, *argv) -> int:
 
 def test_admin_account_add_list_caps_remove(tmp_path, monkeypatch, capsys):
     assert _run(tmp_path, monkeypatch, "admin", "account", "add", "second") == 0
-    assert "read-only" in capsys.readouterr().out
+    assert "New bookings are off" in capsys.readouterr().out
     assert _run(tmp_path, monkeypatch, "admin", "account", "add", "second") == 2  # exists
     assert _run(tmp_path, monkeypatch, "admin", "account", "list") == 0
     listed = capsys.readouterr().out.splitlines()
     assert listed[0].startswith("main (default): session=not_signed_in")
-    assert listed[1] == "second: session=not_signed_in caps: none (read-only)"
+    assert listed[1] == "second: session=not_signed_in caps: none (new bookings off)"
     assert _run(tmp_path, monkeypatch, "admin", "account", "caps", "second", "--max-fare", "XXD 20") == 2
     assert _run(tmp_path, monkeypatch, "admin", "account", "caps", "second", "--max-fare", "XXD 20",
                 "--max-fare-24h", "XXD 50") == 0  # fmt: skip
