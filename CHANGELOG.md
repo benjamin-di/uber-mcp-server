@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.12.2] - 2026-12-26
+
+### Changed
+
+- The quick start now walks through a fare comparison in Claude Code, Codex, Claude Desktop or Cursor before enabling new bookings. It explains how to update an existing entry, require a human prompt and check cancellation permissions.
+- The tool, hosting and troubleshooting guides now live in the reference. Release metadata includes the MCP Registry listing for the local PyPI package.
+
+### Upgrade
+
+- Action required: None.
+- Rollback: Compatible with the previous version.
+
 ## [0.12.1] - 2026-12-23
 
 ### Fixed

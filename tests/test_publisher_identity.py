@@ -10,6 +10,7 @@ import sys
 import tarfile
 import tomllib
 import zipfile
+from email.parser import BytesParser
 from pathlib import Path
 
 import pytest
@@ -58,6 +59,13 @@ def test_distributions_carry_identity_and_installed_loader_requires_it(tmp_path)
     wheel = next(output.glob("*.whl"))
     with zipfile.ZipFile(wheel) as archive:
         assert json.loads(archive.read("uber_mcp/build_identity.json")) == expected
+        metadata = BytesParser().parsebytes(archive.read(f"uber_mcp-{product_version}.dist-info/METADATA"))
+        registry = json.loads((ROOT / "server.json").read_text())
+        (package,) = registry["packages"]
+        assert registry["version"] == package["version"] == metadata["Version"] == product_version
+        assert package["registryType"] == "pypi" and package["identifier"] == metadata["Name"]
+        assert package["runtimeHint"] == "uvx" and package["transport"]["type"] == "stdio"
+        assert f"<!-- mcp-name: {registry['name']} -->".encode() in metadata.get_payload(decode=True).splitlines()
     with tarfile.open(next(output.glob("*.tar.gz"))) as archive:
         member = next(name for name in archive.getnames() if name.endswith("/src/uber_mcp/build_identity.json"))
         assert json.load(archive.extractfile(member)) == expected
