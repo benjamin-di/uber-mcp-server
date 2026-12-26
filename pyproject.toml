@@ -1,6 +1,6 @@
 [project]
 name = "uber-mcp"
-version = "0.13.1"
+version = "0.13.2"
 description = "Unofficial Uber MCP server for live fares, Uber Reserve, ride tracking and receipts. New bookings are off by default."
 readme = "README.md"
 license = "MIT"

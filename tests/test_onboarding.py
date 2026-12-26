@@ -1,7 +1,9 @@
 """Sign-in from a minimal installation and the read-only server option."""
 
+import json
 import sys
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 from test_booking import ARGS
@@ -25,6 +27,18 @@ def test_missing_login_extra(tmp_path, monkeypatch, capsys):
 @pytest.mark.parametrize("code", ["not_signed_in", "session_expired", "connect_unavailable"])
 def test_sign_in_recovery(code):
     assert LOGIN in NEXT_STEP[code] and "operator" in NEXT_STEP[code]
+
+
+def test_registry_starts_read_only_without_an_input_prompt(monkeypatch, tmp_path):
+    manifest = json.loads((Path(__file__).resolve().parents[1] / "server.json").read_text())
+    (package,) = manifest["packages"]
+    # A description or default on a valueless named flag triggers a value prompt in VS Code.
+    assert package.get("packageArguments") == [{"type": "named", "name": "--read-only"}]
+    monkeypatch.setenv("UBER_STATE_DIR", str(tmp_path))
+    started = []
+    monkeypatch.setattr(server, "serve_stdio", started.append)
+    assert cli.main([arg["name"] for arg in package["packageArguments"]]) == 0
+    assert started[0].read_only
 
 
 @pytest.mark.parametrize("args", [[], ["serve"]])

@@ -2,23 +2,27 @@
 
 <!-- mcp-name: io.github.benjamin-di/uber-mcp -->
 
-Ask your AI assistant to compare live Uber fares, track a ride or explain a receipt.
-The quick start runs **read-only**. Booking rides now or with Uber Reserve is optional.
+Compare live Uber fares, track your driver and check several receipts at once from
+Claude Code, Codex, Claude Desktop or Cursor. The quick start is **read-only**.
+You can opt into requesting rides and booking ahead with Uber Reserve.
 
-Works locally with [MCP](https://modelcontextprotocol.io) clients including Claude Code, Codex,
-Claude Desktop and Cursor. Sign in with your Uber rider account. No developer API key required.
+Runs locally with an [MCP](https://modelcontextprotocol.io) client and your Uber rider
+account. No developer API key required.
 
 [Quick start](#quick-start) · [Booking safety](#booking-safety) · [Self-hosting](#running-it-as-a-server) · [Tool reference](https://github.com/benjamin-di/uber-mcp-server/blob/main/docs/reference.md#tools) · [PyPI](https://pypi.org/project/uber-mcp/)
 
-> **You** How much extra would it cost to stop at home on the way to the airport?
+> **You** Check my last six completed rides. How much did I spend in each currency?
+> Show the tolls and flag any missing receipts.
 >
-> **Assistant** An extra **$10**. UberX is $50 direct or $60 with the stop.
-
-> **You** Why was my last ride $50 when the fare was $42?
+> **Assistant** I found five receipts. I left the sixth ride out of the totals because
+> its receipt was unavailable.
 >
-> **Assistant** Your receipt shows $42 for the ride and $8 in bridge and tunnel tolls.
+> | Currency | Receipts | Total | Tolls included |
+> | --- | ---: | ---: | ---: |
+> | USD | 4 | 200.00 | 32.00 |
+> | EUR | 1 | 50.00 | 8.00 |
 
-*Both examples use invented trips and prices from the test suite.*
+*Illustrative answer using synthetic rides. [Reproduce the example without an Uber account](https://github.com/benjamin-di/uber-mcp-server/blob/main/docs/reference.md#receipt-example).*
 
 Unofficial project, unaffiliated with Uber. It uses Uber’s rider website, which can change or
 block access. Use your own account for your own rides. Uber’s terms apply, and automated use
@@ -29,6 +33,12 @@ may put your account at risk.
 You’ll need [uv](https://docs.astral.sh/uv/) (includes `uvx`), Chrome, and an Uber account
 with a payment method in an area where Uber’s rider website (`m.uber.com`) offers rides.
 Run these commands on the same computer and under the same user as your MCP client.
+
+**Before you sign in**
+
+The server saves your Uber session on this computer.
+Even in read-only mode, your assistant can see addresses, trip history, payment labels
+and ride PINs. Use a client you trust. [Privacy and sign-out](#privacy)
 
 ### 1. Sign in
 
@@ -73,25 +83,28 @@ In Claude Desktop, open Settings → Developer → Edit Config. For Cursor, use 
 
 ### 3. Try a fare comparison
 
-Restart the client or open a new session. Replace the brackets with places near you.
+Restart the client or open a new session. Ask your assistant to call `uber_status` first.
+Look for `"read_only": true` under `booking`. If it’s missing, check that your client
+passes `--read-only` and restart. This also applies to [Registry installs](https://github.com/benjamin-di/uber-mcp-server/blob/main/docs/reference.md#read-only-mode).
+
+Then try this with places near you.
 
 > Compare rides from [pickup] to [destination]. Show pickup times, estimated arrival and price.
 > Flag metered fares. Don’t book anything.
 
 A fare confirms that Uber accepted your sign-in. Check the matched addresses and name
-your terminal for airport trips. To verify read-only mode, ask your assistant to call
-`uber_status` and check for `"read_only": true` under `booking`.
+your terminal for airport trips.
 
 ## What else can I ask?
 
 | Task | Try asking |
 | --- | --- |
-| Compare a route with a stop | “How much would it cost to stop at the supermarket on the way home?” |
+| Compare a route with a stop | “How much extra would it cost to stop at home on the way to the airport?” |
 | Check a future fare | “What does Uber Reserve quote for a ride to Terminal 1 tomorrow at 6 am local time?” |
 | Find your car | “Has my driver arrived? What car and plate should I look for?” |
 | Check your ETA | “When are we expected to reach the hotel?” |
 | Review expenses | “Add up my last five completed rides. Keep each currency separate.” |
-| Explain a charge | “Show me the fare, tolls and fees on my last receipt.” |
+| Explain a charge | “Why was my last ride $50 when the fare was $42?” |
 
 Uber holds [Reserve bookings](https://github.com/benjamin-di/uber-mcp-server/blob/main/docs/reference.md#reserve-a-future-ride)
 even when your computer is off. A reservation doesn’t guarantee a driver. This server supports

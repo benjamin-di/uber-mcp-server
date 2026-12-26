@@ -98,6 +98,26 @@ For cancelled or upcoming trips, the reported beginning can be the requested/sch
 tolls, airport fees) and the `payments` with method, amount and time, all as Uber displays them. `available` is false
 when Uber has no receipt, as for a cancelled ride without a fee.
 
+### Receipt example
+
+The [README example](../README.md#uber-mcp-server) runs against six invented completed rides
+in two pages of personal trip history. From a checkout with [uv](https://docs.astral.sh/uv/)
+installed, run this command to print the results without signing in or contacting Uber.
+
+```sh
+uv run --locked pytest -q -s tests/test_receipt_example.py
+```
+
+The [test](../tests/test_receipt_example.py) calls `uber_trips` and follows `next_cursor`.
+For each ride it calls `uber_trip(id, include_receipt=true)`. The assistant does the arithmetic
+in the conversation. The test repeats it with explicit currency codes and English receipt labels.
+The five receipts total USD 200 and EUR 50, including USD 32 and EUR 8 in tolls.
+One ride has a fare but no receipt, so it stays out of the receipt totals.
+
+For your own rides, check for completed trips and group receipts by currency. Uber returns
+localized text. Flag ambiguous amounts or labels instead of guessing, and count each receipt
+total once. Trip history uses the personal profile and may omit business rides.
+
 ## Reserve a future ride
 
 Ask your assistant to reserve a ride for an exact pickup date and time, for example from `Example Hotel` to
@@ -166,10 +186,14 @@ Use version 0.13.0 or later. The flag goes **before** the subcommand. For a cont
 use `--read-only serve --host 0.0.0.0 --port 8000` as the image command. Docker’s own
 `--read-only` option controls filesystem access and does not restrict ride actions.
 
-The server exposes nine tools. It rejects calls to `uber_request_ride`, `uber_reserve_ride`,
+The MCP Registry listing requests `--read-only` for new installs. Some clients may ignore
+package arguments or retain older settings. Check `uber_status` in your client after installation.
+If `booking.read_only` is missing, add `--read-only` after the package name in your client’s
+launch command and restart it. Running `uvx uber-mcp` alone still allows cancellations.
+
+In read-only mode the server exposes nine tools. It rejects calls to `uber_request_ride`, `uber_reserve_ride`,
 `uber_cancel_ride` and `uber_cancel_reservation`, including confirmations of earlier previews.
-Use the Uber app to manage existing rides. In your client, check that `uber_status` reports
-`booking.read_only` as true. Running the separate CLI `status` command only reflects
+Use the Uber app to manage existing rides. The separate CLI `status` command only reflects
 the settings passed to that command.
 
 The restriction covers all accounts on this server process, including accounts with caps.

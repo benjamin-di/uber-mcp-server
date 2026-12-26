@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.13.2] - 2026-12-26
+
+### Fixed
+
+- The MCP Registry listing now passes `--read-only` as a standalone flag for clients that honor package arguments. The CLI default and existing saved configurations are unchanged.
+- The quick start explains session storage and data access before sign-in. A runnable example shows how to review six rides, separate currencies and flag missing receipts without an Uber account.
+
+### Upgrade
+
+- Action required: none.
+- Rollback: compatible with the previous version. The previous listing omits the flag. Keep `--read-only` in the client command and verify `booking.read_only` with `uber_status` to block ride requests and cancellations.
+
 ## [0.13.1] - 2026-12-26
 
 ### Changed

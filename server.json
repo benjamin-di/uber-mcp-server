@@ -3,7 +3,7 @@
   "name": "io.github.benjamin-di/uber-mcp",
   "title": "Uber MCP Server",
   "description": "Unofficial Uber fares, ride tracking, receipts and Reserve. New bookings are off by default.",
-  "version": "0.13.1",
+  "version": "0.13.2",
   "repository": {
     "url": "https://github.com/benjamin-di/uber-mcp-server",
     "source": "github"
@@ -12,8 +12,14 @@
     {
       "registryType": "pypi",
       "identifier": "uber-mcp",
-      "version": "0.13.1",
+      "version": "0.13.2",
       "runtimeHint": "uvx",
+      "packageArguments": [
+        {
+          "type": "named",
+          "name": "--read-only"
+        }
+      ],
       "transport": {
         "type": "stdio"
       }
