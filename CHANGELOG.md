@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.14.0] - 2026-12-28
+
+### Added
+
+- See when renewal needs you to sign in while your current access still works. The status tool distinguishes that request from an inconclusive renewal.
+- A refused sign-in records its first rejection time and a safe reason for that generation. Restarting the service keeps the refusal in effect.
+
+### Upgrade
+
+- Action required: none.
+- Rollback: compatible with 0.13.2. It reads the same session files and ignores the new status fields. It may check a refused sign-in again after restart, so reconnect first if access ended.
+
 ## [0.13.2] - 2026-12-26
 
 ### Fixed

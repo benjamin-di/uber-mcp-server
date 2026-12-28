@@ -371,7 +371,13 @@ class Uber:
                 # that, and end a sign-in Uber still knows.
                 outcome = self.renewer(until)
                 if outcome == "person":  # about these cookies: a sign-in or renewal made meanwhile stays
-                    self._refused(generation, (site, site_cookie(from_jar(jar), site)), "sign-on wants a person")
+                    self._refused(
+                        generation,
+                        (site, site_cookie(from_jar(jar), site)),
+                        "sign-on wants a person",
+                        dir_ino=dir_ino,
+                        reason="sign_on_person",
+                    )
                 if outcome != "ok":
                     raise UberError("upstream_error", log_detail="sign-in not renewed yet")
                 generation, jar, user_agent, rider, dir_ino = self.session.checkout_with_identity()
@@ -383,20 +389,40 @@ class Uber:
         sent = (str(site), site_cookie(baseline, str(site)))
         url, body, headers = self._request(operation, surface, variables, user_agent)
         try:
-            status, text = self.transport.post(jar, url, body, headers, deadline=deadline, limit=limit)
-        except UberError as exc:
-            if exc.code == "session_expired":
-                self._refused(generation, sent, exc.log_detail)
-            raise
+            try:
+                status, text = self.transport.post(jar, url, body, headers, deadline=deadline, limit=limit)
+            except UberError as exc:
+                if exc.code == "session_expired":
+                    self._refused(generation, sent, exc.log_detail, dir_ino=dir_ino, reason="redirect_auth")
+                raise
+            # Compare the refusal to the credentials sent before accepting any
+            # cookie changes from that same response (including deletions).
+            return self._data(
+                operation,
+                surface,
+                generation,
+                status,
+                text,
+                money,
+                strict=strict,
+                rider=rider,
+                dir_ino=dir_ino,
+                sent=sent,
+            )
         finally:
             self.session.store_jar(jar, generation, baseline=baseline, rider=rider, dir_ino=dir_ino)
-        return self._data(
-            operation, surface, generation, status, text, money, strict=strict, rider=rider, dir_ino=dir_ino, sent=sent
-        )
 
-    def _refused(self, generation: int, sent: tuple[str, str | None] | None, detail: str | None) -> NoReturn:
+    def _refused(
+        self,
+        generation: int,
+        sent: tuple[str, str | None] | None,
+        detail: str | None,
+        *,
+        dir_ino: int | None,
+        reason: str = "unknown",
+    ) -> NoReturn:
         """Uber refused these cookies: the sign-in is over, unless newer ones replaced them on the way."""
-        if self.session.mark("dead", generation, sent=sent):
+        if self.session.mark("dead", generation, sent=sent, reason=reason, dir_ino=dir_ino):
             raise UberError("session_expired", log_detail=detail)
         raise UberError("upstream_error", log_detail="the sign-in was renewed meanwhile")
 
@@ -417,11 +443,17 @@ class Uber:
         if status == 429:
             raise UberError("blocked", log_detail=f"429 {operation}")
         if status == 401 or (surface == "riders" and status == 404):
-            self._refused(generation, sent, f"{status} {operation}")
+            self._refused(
+                generation,
+                sent,
+                f"{status} {operation}",
+                dir_ino=dir_ino,
+                reason="http_401" if status == 401 else "riders_404",
+            )
         if status == 403:
             if _looks_like_challenge(text):  # Cloudflare or bot defence, not the sign-in
                 raise UberError("blocked", log_detail=f"403 challenge {operation}")
-            self._refused(generation, sent, f"403 {operation}")
+            self._refused(generation, sent, f"403 {operation}", dir_ino=dir_ino, reason="http_403")
         if status >= 500:
             raise UberError("upstream_error", log_detail=f"{status} {operation}")
         try:
@@ -434,21 +466,30 @@ class Uber:
             raise UberError("schema_changed", log_detail=f"not an object {operation}")
         errors = payload.get("errors") or []
         codes = {str((e.get("extensions") or {}).get("code") or "") for e in errors if isinstance(e, dict)}
-        if codes & SIGNED_OUT_CODES:
-            self._refused(generation, sent, f"graphql {sorted(codes)} {operation}")
+        matched_signed_out = sorted(codes & SIGNED_OUT_CODES)
+        if matched_signed_out:
+            self._refused(
+                generation,
+                sent,
+                f"graphql {matched_signed_out} {operation}",
+                dir_ino=dir_ino,
+                reason="graphql_unauthenticated",
+            )
         data = payload.get("data")
         if monetary and operation == "TripRequest" and status == 200 and (refusal := _refusal(payload)):
             raise UberError("uber_refused", refusal)
         if monetary and (status != 200 or errors or payload.get("errors") not in (None, [])):
             raise UberError("outcome_unknown")
-        if codes & SCHEMA_CODES or (errors and _validation_error(errors)):
-            raise UberError("schema_changed", log_detail=f"graphql {sorted(codes)} {operation}")
+        matched_schema = sorted(codes & SCHEMA_CODES)
+        if matched_schema or (errors and _validation_error(errors)):
+            detail = f"graphql {matched_schema} {operation}" if matched_schema else f"graphql validation {operation}"
+            raise UberError("schema_changed", log_detail=detail)
         if (
             not isinstance(data, dict)
             or (strict and (status != 200 or payload.get("errors") not in (None, [])))
             or (errors and not any(v for v in data.values()))
         ):
-            raise UberError("upstream_error", log_detail=f"graphql errors {sorted(codes)} {operation}")
+            raise UberError("upstream_error", log_detail=f"graphql {len(errors)} error(s) {operation}")
         if operation in ("CurrentUserRidersWeb",):
             user = data.get("currentUser") or {}
             expected_rider = rider if rider is not None else (self.session.account or {}).get("uuid")

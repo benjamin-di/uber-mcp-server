@@ -28,7 +28,7 @@ omits the four request, reserve and cancellation tools from this list.
 | `uber_trips(limit 1..20, cursor, include_details, timezone)` | Upcoming (first page) and past trips, newest first. Optional past-ride details include category, receipt vehicle, route and times. Pages back with `next_cursor`. |
 | `uber_trip(id, timezone, include_receipt, include_map)` | One trip: status, fare, category, receipt vehicle description/year when available, driver, pickup/drop-off/stops, times, distance and duration. Optionally the itemised receipt (fare, fees, tolls, payments) and a (very long) route map link. |
 | `uber_account()` | The signed-in rider: first name, rating, sign-up country, completed trips, Uber One, payment methods (id, name, type, which one the app uses), Uber Cash, money owed, and the server's booking caps and 24-hour spend. |
-| `uber_status(check)` | Sign-in state (`signed_in`, `generation`, when proven, `cookie_expiry`), today's request budget, any pause, booking caps and spend, `last_error`, and `sign_in_links` (whether `uber_connect` works here). `check=true` adds the cached canary (for monitoring). |
+| `uber_status(check)` | Sign-in state (`signed_in`, `generation`, when proven, `cookie_expiry`, `renewal_status`, `dead_at`, `dead_reason`), today's request budget, any pause, booking caps and spend, `last_error`, and `sign_in_links` (whether `uber_connect` works here). `check=true` adds the cached canary (for monitoring). |
 | `uber_connect()` | The authenticated My connections link, where the owner starts sign-in to their own Uber account ([Signing in with a link](#signing-in-with-a-link)). Its confirmation annotations stay unchanged; returning the link starts and replaces nothing. |
 
 A pickup or drop-off can be a saved place's label (`Home`), a place id from `uber_places` (Google place ids such as
@@ -327,7 +327,15 @@ the session and closes. A running server picks up the new session with its next 
   (`UBER_KEEPALIVE_SECONDS`), which lets Uber renew its short-lived cookies; `uber_status` shows when each sign-in
   cookie expires. `sign_in_expiry` names the day the first lasting one does; from five days before, it and price
   checks carry a reminder to sign in again. When the session ends, tools return `session_expired`: sign in again.
-- `uvx uber-mcp status` reads the local session without contacting Uber. A saved session starts
+- Check `uber_status.renewal_status` for the current sign-in. It is null until a renewal attempt.
+  A result of `person` means Uber needs you to sign in again, even if access still works.
+  The warning stays visible through inconclusive attempts until renewal succeeds or you sign in again.
+  Otherwise `pending` means an attempt has no recorded outcome, `failed` means it could not complete,
+  and `ok` means renewal succeeded. The `at` field gives the time of that result.
+- If Uber refuses the sign-in, `dead_at` and `dead_reason` report the first refusal time and a
+  category such as `http_401`. Restarting with the saved refusal keeps that sign-in inactive.
+  The category describes the response. Uber may not explain why it ended access.
+- `uvx uber-mcp status` reads the local session without contacting Uber. A new saved session starts
   with `"state": "unverified"`, `"signed_in": false` and a `saved_at` timestamp. A successful fare
   lookup verifies it in the running server. Ask that server for `uber_status` to see the live state.
   Each new CLI process starts its own offline check.

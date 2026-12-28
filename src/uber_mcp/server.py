@@ -45,6 +45,7 @@ from .config import Settings
 from .connect import ConnectFlow
 from .connections import Connections, ConnectionsConfig
 from .errors import AGENT_INPUT_CODES, DECISION_CODES, LOGIN_HELP, TRANSIENT, UberError
+from .fsio import locked
 from .identity import build_identity
 from .logs import ToolCallLog, stamp_handlers, uvicorn_log_config
 from .places import MAX_STOPS, Places, matched, terminal_choice, view
@@ -178,7 +179,7 @@ class UberService:
         self.account_id = account or settings.default_account
         self.state = StateStore(settings.state_dir, budget=settings.daily_budget)
         self.shared = shared or self.state
-        self.session = Session(settings.session_path, settings.session_key)
+        self.session = Session(settings.session_path, settings.session_key, state=self.state)
         self.uber = Uber(transport or Transport(self.shared), self.session)
         self.uber.renewer = self.renew_sign_in
         self.places = Places(self.uber)
@@ -353,17 +354,23 @@ class UberService:
         if not self.session.sites_to_renew():
             return "ok"
         generation = self.session.status().get("generation")
+        if not isinstance(generation, int) or generation < 1:
+            return "failed"
         ended = bool(self.session.sites_to_renew(before=0))
-        last = self.state.claim("renewal", generation, RENEW_RETRY_ENDED if ended else RENEW_RETRY)
-        if last is not None:
-            return "ok" if not self.session.sites_to_renew(before=0) else last
+        token, last = self.state.claim_renewal(generation, RENEW_RETRY_ENDED if ended else RENEW_RETRY)
+        if token is None:
+            if not self.session.sites_to_renew(before=0):
+                return "ok"
+            return last or "failed"
+        result = "failed"
         try:
             result = self.uber.renew(until)
         except UberError as exc:
             log.warning("sign-in not renewed: %s", exc.code)
             return "failed"
-        self.state.record("renewal", {"at": self.state.now(), "generation": generation, "result": result})
-        return result
+        finally:
+            accepted = self.state.finish_renewal(generation, token, result)
+        return result if accepted else "failed"
 
     def keepalive_due(self, failed_at: float | None) -> bool:
         if self.session.never_signed_in():
@@ -391,7 +398,7 @@ class UberService:
                 session[key] = iso(session[key])
         if isinstance(session.get("cookie_expiry"), dict):
             session["cookie_expiry"] = {k: iso(v) for k, v in session["cookie_expiry"].items()}
-        renewal = self.state.get("renewal") or {}
+        renewal_status = self.state.renewal_status(session.get("generation"))
         snapshot = self.state.snapshot()
         if self.shared is not self.state:  # Uber's budget and pause are the server's, not this account's
             shared = self.shared.snapshot()
@@ -403,10 +410,11 @@ class UberService:
             **snapshot,
             **({"sign_in_expiry": expiry} if expiry else {}),
             **(
-                {"sign_in_renewed_at": iso(renewal["at"])}
-                if renewal.get("result") == "ok" and renewal.get("generation") == session.get("generation")
+                {"sign_in_renewed_at": renewal_status["at"]}
+                if renewal_status is not None and renewal_status["result"] == "ok"
                 else {}
             ),
+            "renewal_status": renewal_status,
             "booking": self.booking.caps(),
             "sign_in_links": self.settings.connect_enabled,
         }
@@ -497,6 +505,14 @@ class Accounts:
             service = UberService(
                 settings, transport=self.default.uber.transport, shared=self.default.state, account=account_id
             )
+
+            @contextlib.contextmanager
+            def account_guard():
+                # Account removal and re-creation take this same outer lock.
+                with locked(self.settings.state_dir / ".connections-adoption.lock"):
+                    yield instance is not None and accounts.instance_id(self.settings, account_id) == instance
+
+            service.session.refusal_guard = account_guard
             self._others[account_id] = (settings, instance, service)
             if not allow_disconnected:
                 service.session.connection.require_active()
@@ -902,9 +918,10 @@ def create_server(
     async def uber_status(
         check: Annotated[bool, Field(description="Also run the cached liveness canary (monitoring)")] = False,
     ) -> dict[str, Any]:
-        """Sign-in state (signed_in, generation, when proven, cookie expiry), today's request budget, any pause after
-        Uber pushed back, booking caps and spend, last_error (the newest failure no later success has cleared) and
-        sign_in_links (whether uber_connect can make a sign-in link). check=true adds the cached canary."""
+        """Sign-in state (signed_in, generation, when proven, dead_at/dead_reason, cookie expiry, renewal_status),
+        today's request budget, any pause after Uber pushed back, booking caps and spend, last_error (the newest
+        failure no later success has cleared) and sign_in_links (whether uber_connect can make a sign-in link).
+        check=true adds the cached canary."""
         return await call("uber_status", UberService.status, check)
 
     if settings.read_only:

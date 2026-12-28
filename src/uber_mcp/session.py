@@ -18,6 +18,8 @@ import re
 import secrets
 import threading
 import time
+from collections.abc import Callable
+from contextlib import AbstractContextManager, ExitStack, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -28,6 +30,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from .connection_state import ConnectionState
 from .errors import UberError
 from .fsio import _fsync_dir, atomic_write_bytes, file_key, locked, read_private
+from .state import StateStore, sanitize_refusal_reason
 
 log = logging.getLogger(__name__)
 
@@ -124,12 +127,17 @@ class Held:
     state: str = "unverified"  # -> live (a read proved it) | dead (Uber refused it; stays dead)
     verified_at: float | None = None
     dead_at: float | None = None
+    dead_reason: str | None = None
 
 
 class Session:
-    def __init__(self, path: Path, key: bytes | None = None, clock=time.time) -> None:
+    def __init__(
+        self, path: Path, key: bytes | None = None, clock=time.time, *, state: StateStore | None = None
+    ) -> None:
         self.path = Path(path)
         self.connection = ConnectionState(self.path.parent)
+        self.refusal_guard: Callable[[], AbstractContextManager[bool]] = lambda: nullcontext(True)
+        self._state = state if state is not None else StateStore(self.path.parent, budget=0, clock=clock)
         self._key = key
         self._clock = clock
         self._lock = threading.Lock()
@@ -137,6 +145,27 @@ class Session:
         self._file: tuple[int, int, int] | None = None
         self._held: Held | None = None
         self._error: str | None = None
+
+    def _apply_persisted_refusal(self, held: Held) -> None:
+        if held.state == "dead":
+            return
+        try:
+            refusal = self._state.session_refusal(held.generation)
+        except OSError as exc:
+            log.error("could not read session refusal (%s)", type(exc).__name__)
+            return
+        if refusal is not None:
+            held.state = "dead"
+            held.dead_at = refusal["at"]
+            held.dead_reason = sanitize_refusal_reason(refusal["reason"])
+
+    def _record_refusal(self, generation: int, at: float, reason: str) -> dict[str, Any]:
+        sanitized = sanitize_refusal_reason(reason)
+        try:
+            return self._state.record_session_refusal(generation, at, sanitized)
+        except OSError as exc:
+            log.error("could not persist session refusal (%s)", type(exc).__name__)
+            return {"generation": generation, "at": at, "reason": sanitized}
 
     # -- the file ---------------------------------------------------------------------------------------------
 
@@ -179,6 +208,8 @@ class Session:
         the verdict."""
         key = file_key(self.path)
         if key is not None and key == self._file:
+            if self._held is not None and self._held.state != "dead":
+                self._apply_persisted_refusal(self._held)
             return
         self._file = None
         if key is None:
@@ -204,8 +235,10 @@ class Session:
                 data["cookies"],
                 float(data.get("saved_at") or 0),
             )
+            self._apply_persisted_refusal(self._held)
         elif data["generation"] == held.generation:
             held.cookies = data["cookies"]  # another process's write-back of the same sign-in
+            self._apply_persisted_refusal(held)
 
     def _write(self, payload: dict[str, Any]) -> None:
         atomic_write_bytes(self.path, self._encode(json.dumps(payload, separators=(",", ":")).encode()))
@@ -397,6 +430,9 @@ class Session:
                 with locked(self._lock_path):
                     if dir_ino is not None and self._dir_ino() != dir_ino:
                         return
+                    self._apply_persisted_refusal(held)
+                    if held.state == "dead":
+                        return
                     current = self._parse()
                     if current["generation"] != generation:
                         return  # a newer sign-in won; the next call adopts it
@@ -425,6 +461,9 @@ class Session:
                 with locked(self._lock_path):
                     if dir_ino is not None and self._dir_ino() != dir_ino:
                         return "failed"
+                    self._apply_persisted_refusal(held)
+                    if held.state == "dead":
+                        return "failed"
                     current = self._parse()
                     if current["generation"] != generation or current["account"].get("uuid") != rider:
                         return "failed"
@@ -438,12 +477,43 @@ class Session:
             log.error("could not save the renewed sign-in (%s)", type(exc).__name__)
             return "failed"
 
-    def mark(self, state: str, generation: int, *, sent: tuple[str, str | None] | None = None) -> bool:
+    def mark(
+        self,
+        state: str,
+        generation: int,
+        *,
+        sent: tuple[str, str | None] | None = None,
+        reason: str | None = None,
+        dir_ino: int | None = None,
+    ) -> bool:
         """What Uber said about ``generation``: "live" (a read worked as the rider) or "dead" (refused). ``sent``:
         the site and its cookie a refusal is about; False when a newer one, or a new sign-in, has replaced it."""
-        with self._lock:
+        with ExitStack() as locks:
+            if state == "dead":
+                try:
+                    if not locks.enter_context(self.refusal_guard()):
+                        return False
+                except OSError:
+                    log.error("could not verify the account instance for a refusal")
+                    return False
+            locks.enter_context(self._lock)
             if sent is not None:
+                # Serialize the comparison and recording with same-generation
+                # renewal. A replacement account may reuse the generation.
+                if dir_ino is not None and self._dir_ino() != dir_ino:
+                    return False
+                try:
+                    locks.enter_context(locked(self._lock_path))
+                except OSError:
+                    # Preserve the in-memory verdict on storage failure.
+                    log.error("could not lock session to record refusal")
+                if dir_ino is not None and self._dir_ino() != dir_ino:
+                    return False
                 self._refresh()
+                if self._error:
+                    return False
+            elif self._held is not None and self._held.state != "dead":
+                self._apply_persisted_refusal(self._held)
             held = self._held
             if sent is not None and held is not None and held.generation > generation:
                 return False
@@ -455,8 +525,10 @@ class Session:
             if state == "live":
                 held.verified_at = self._clock()
             else:
-                held.dead_at = self._clock()
-                log.warning("session generation %d refused by Uber", generation)
+                persisted = self._record_refusal(generation, self._clock(), sanitize_refusal_reason(reason))
+                held.dead_at = persisted["at"]
+                held.dead_reason = persisted["reason"]
+                log.warning("session generation %d refused by Uber (%s)", generation, held.dead_reason)
             return True
 
     @property
@@ -508,6 +580,7 @@ class Session:
                 "saved_at": held.saved_at,
                 "verified_at": held.verified_at,
                 "dead_at": held.dead_at,
+                "dead_reason": held.dead_reason,
                 "cookie_expiry": expiry,
                 "sign_in_ends": ends,
                 "sign_in_ends_soon": ends is not None and ends - self._clock() < EXPIRES_SOON,

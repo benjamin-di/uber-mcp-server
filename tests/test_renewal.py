@@ -422,3 +422,162 @@ def test_a_late_answer_that_clears_the_old_cookie_leaves_the_new_one(tmp_path, f
     cleared = [c for c in before if c["domain"] != ".m.uber.com"]
     svc.session.store_jar(session.to_jar(cleared), 2, baseline=before)
     assert days_left(second(tmp_path, fake, sign_on), "m.uber.com") > 29
+
+
+def test_early_warning_surfaces_person_while_live_and_not_soon(tmp_path, fake):
+    unauthenticated = make_service(tmp_path / "empty", fake, signed_in=False)
+    empty_status = unauthenticated.status(False)
+    assert "renewal_status" in empty_status and empty_status["renewal_status"] is None
+
+    svc, sign_on = signed_in(tmp_path / "live", fake, days=8)
+    before_status = svc.status(False)
+    assert "renewal_status" in before_status and before_status["renewal_status"] is None
+
+    sign_on.known = False
+    round_of(svc)
+    sent_before = len(fake.sent)
+    out = svc.status(False)
+    assert len(fake.sent) == sent_before  # passive status makes no network calls
+    assert out["signed_in"] is True and out["state"] == "live"
+    assert out["sign_in_expiry"]["soon"] is False
+    assert out["renewal_status"]["result"] == "person"
+    assert isinstance(out["renewal_status"]["at"], str) and "T" in out["renewal_status"]["at"]
+
+
+def test_person_is_preserved_through_inconclusive_retries_until_success_or_new_generation(tmp_path, fake):
+    svc, sign_on = signed_in(tmp_path, fake, days=8)
+    sign_on.known = False
+    round_of(svc)
+    first = svc.status(False)["renewal_status"]
+    assert first is not None and first["result"] == "person"
+
+    # Inconclusive retry (timeout / upstream_error) must preserve person both in-flight and after failure.
+    now = svc.state.now()
+    svc.state._clock = lambda: now + server.RENEW_RETRY + 1
+    seen_during_retry: list[dict | None] = []
+
+    def failing_auth(req):
+        seen_during_retry.append(svc.status(False)["renewal_status"])
+        raise TimeoutError
+
+    sign_on.answers["auth.uber.com"] = failing_auth
+    round_of(svc)
+    assert seen_during_retry and seen_during_retry[0] == first
+    assert svc.status(False)["renewal_status"] == first
+
+    # Subsequent successful renewal clears person to ok.
+    del sign_on.answers["auth.uber.com"]
+    sign_on.known = True
+    svc.state._clock = lambda: now + 2 * server.RENEW_RETRY + 2
+    round_of(svc)
+    after_ok = svc.status(False)["renewal_status"]
+    assert after_ok is not None and after_ok["result"] == "ok"
+
+    # A new sign-in clears renewal_status for the new generation.
+    svc.session.write({"uuid": fx.RIDER, "name": "Alex"}, "UA", COOKIES)
+    assert svc.status(False)["renewal_status"] is None
+
+
+def test_renewal_status_distinguishes_pending_from_failed(tmp_path, fake):
+    svc, sign_on = signed_in(tmp_path, fake, days=8)
+    seen_in_flight: list[dict | None] = []
+
+    def slow_fail(req):
+        seen_in_flight.append(svc.status(False)["renewal_status"])
+        raise TimeoutError
+
+    sign_on.answers["auth.uber.com"] = slow_fail
+    assert svc.renew_sign_in() == "failed"
+    assert seen_in_flight and seen_in_flight[0]["result"] == "pending"
+    assert isinstance(seen_in_flight[0]["at"], str)
+    after = svc.status(False)["renewal_status"]
+    assert after is not None and after["result"] == "failed"
+
+
+def test_late_renewal_completion_does_not_overwrite_newer_attempt_or_generation(tmp_path, fake):
+    svc, sign_on = signed_in(tmp_path, fake, days=8)
+    other = second(tmp_path, fake, sign_on)
+    base_now = svc.state.now()
+
+    def superseded_auth(req):
+        # While svc's attempt is still in-flight, another process claims and completes a newer renewal.
+        other.state._clock = lambda: base_now + server.RENEW_RETRY + 5
+        del sign_on.answers["auth.uber.com"]
+        assert other.renew_sign_in() == "ok"
+        return Response(200, b"<!doctype html>sign in")
+
+    sign_on.answers["auth.uber.com"] = superseded_auth
+    svc.renew_sign_in()
+    out = other.status(False)
+    assert out["renewal_status"] is not None and out["renewal_status"]["result"] == "ok"
+    assert svc.status(False)["renewal_status"]["result"] == "ok"
+
+
+def test_expired_sign_on_person_records_sign_on_person_refusal_across_restart(tmp_path, fake):
+    svc, sign_on = signed_in(tmp_path, fake, days=-1)
+    sign_on.known = False
+    with pytest.raises(UberError) as exc:
+        svc.ride_status()
+    assert exc.value.code == "session_expired"
+    out = svc.status(False)
+    assert out["state"] == "dead" and out["dead_reason"] == "sign_on_person" and out["dead_at"] is not None
+    restarted = make_service(tmp_path, fake, signed_in=False)
+    out2 = restarted.status(False)
+    assert out2["state"] == "dead" and out2["dead_reason"] == "sign_on_person" and out2["dead_at"] == out["dead_at"]
+
+
+def test_prior_person_warning_cannot_turn_an_inconclusive_retry_into_refusal(tmp_path, fake):
+    svc, sign_on = signed_in(tmp_path, fake, days=-1)
+    sign_on.known = False
+    assert svc.renew_sign_in() == "person"
+    warning = svc.status(False)["renewal_status"]
+    now = svc.state.now()
+    svc.state._clock = lambda: now + server.RENEW_RETRY_ENDED + 1
+
+    def timeout(req):
+        raise TimeoutError
+
+    sign_on.answers["auth.uber.com"] = timeout
+    assert svc.renew_sign_in() == "failed"
+    with pytest.raises(UberError) as exc:
+        svc.ride_status()
+    assert exc.value.code == "upstream_error"
+    assert svc.status(False)["state"] != "dead"
+    assert svc.status(False)["renewal_status"] == warning
+
+
+def test_superseded_person_does_not_end_access_after_a_newer_failed_try(tmp_path, fake):
+    svc, sign_on = signed_in(tmp_path, fake, days=-1)
+    other = second(tmp_path, fake, sign_on)
+    other.state._clock = lambda: svc.state.now() + server.RENEW_RETRY_ENDED + 5
+
+    def timeout(req):
+        raise TimeoutError
+
+    def late_person(req):
+        sign_on.answers["auth.uber.com"] = timeout
+        assert other.renew_sign_in() == "failed"
+        return Response(200, b"<!doctype html>sign in")
+
+    sign_on.answers["auth.uber.com"] = late_person
+    with pytest.raises(UberError) as exc:
+        svc.ride_status()
+    assert exc.value.code == "upstream_error"
+    assert other.status(False)["state"] != "dead"
+    assert other.status(False)["renewal_status"]["result"] == "failed"
+
+
+def test_refusal_that_clears_cookie_is_not_a_concurrent_renewal(tmp_path, fake):
+    svc, sign_on = signed_in(tmp_path, fake, days=25)
+    original = svc.uber.transport._opener
+
+    def clear_cookie(jar):
+        jar.clear(".m.uber.com", "/", "csid")
+        return original(jar)
+
+    svc.uber.transport._opener = clear_cookie
+    fake.override["GetStatus"] = lambda _: (401, "{}")
+    with pytest.raises(UberError) as exc:
+        svc.ride_status()
+    assert exc.value.code == "session_expired"
+    assert second(tmp_path, fake, sign_on).status(False)["dead_reason"] == "http_401"
